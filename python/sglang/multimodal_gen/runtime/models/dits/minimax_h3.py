@@ -2673,9 +2673,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
     ) -> dict[str, torch.Tensor]:
         """Project released-checkpoint AdaLN LoRAs onto pruned coordinates."""
         if getattr(self, "_adaln_live_fp8", False) and adapter:
-            raise ValueError(
-                "MiniMax H3 live-FP8 AdaLN prototype does not support LoRA"
-            )
+            raise ValueError("MiniMax H3 live-FP8 AdaLN mode does not support LoRA")
         _reject_non_lora_delta_tensors(adapter)
         if self._adaln_precomputed:
             _reject_adaln_lora(list(adapter))
@@ -2937,9 +2935,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
 
     def validate_lora_layers(self, layer_names: list[str]) -> None:
         if getattr(self, "_adaln_live_fp8", False) and layer_names:
-            raise ValueError(
-                "MiniMax H3 live-FP8 AdaLN prototype does not support LoRA"
-            )
+            raise ValueError("MiniMax H3 live-FP8 AdaLN mode does not support LoRA")
         if self._adaln_precomputed:
             _reject_adaln_lora(layer_names)
 

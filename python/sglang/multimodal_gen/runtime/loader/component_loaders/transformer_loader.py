@@ -75,6 +75,48 @@ def _class_param_names_mapping(model_cls, mapping: dict | None):
         model_cls.param_names_mapping = original
 
 
+def _h3_live_fp8_incompatibilities(
+    server_args, component_name: str, runtime_quant_config: Any
+) -> list[str]:
+    """Conditions that keep the existing online flag on the native rebuild path."""
+    reasons = []
+    if getattr(server_args, "tp_size", 1) != 2:
+        reasons.append("TP != 2")
+    if not server_args.should_configure_layerwise_offload_for_lazy_component(
+        component_name
+    ):
+        reasons.append("transformer layerwise offload disabled")
+    if getattr(server_args, "enable_torch_compile", False):
+        reasons.append("torch.compile enabled")
+    if getattr(server_args, "enable_breakable_cuda_graph", False):
+        reasons.append("breakable CUDA graphs enabled")
+    if (
+        getattr(server_args, "cache_dit_config", None) is not None
+        or envs.SGLANG_CACHE_DIT_ENABLED
+    ):
+        reasons.append("Cache-DiT enabled")
+    if (
+        getattr(server_args, "lora_path", None) is not None
+        or getattr(server_args, "lora_paths", None)
+        or getattr(server_args, "allow_request_lora_paths", False)
+    ):
+        reasons.append("LoRA active")
+    if not current_platform.is_cuda():
+        reasons.append("non-CUDA execution")
+    if runtime_quant_config is None or not all(
+        config.get_name() == "fp8"
+        and not getattr(config, "is_checkpoint_fp8_serialized", True)
+        and getattr(config, "weight_block_size", None) is None
+        and getattr(config, "activation_block_size", None) is None
+        and getattr(config, "activation_scheme", "dynamic") == "dynamic"
+        for config in quant_sub_configs(runtime_quant_config)
+    ):
+        reasons.append("native or unsupported quantization")
+    if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32:
+        reasons.append("fp32 rebuild precision")
+    return reasons
+
+
 def _checkpoint_weights_iterator(quant_spec, safetensors_list, key_filter):
     """Iterator for checkpoints the generic safetensors reader cannot pass as-is."""
     if quant_spec.gguf_layout is not None:
@@ -483,13 +525,11 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             comfy_quant_key_filter if quant_spec.uses_comfy_layer_markers else None
         )
         adaln_cache_path = component_server_args.minimax_h3_adaln_cache_path
-        adaln_live_fp8 = bool(envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_LIVE_FP8)
-        if adaln_live_fp8 and not component_server_args.minimax_h3_adaln_online:
-            raise ValueError(
-                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_LIVE_FP8=1 requires explicit "
-                "--minimax-h3-adaln-online true; it does not auto-select "
-                "online AdaLN or act as an optimization by itself"
-            )
+        # The existing online flag is the sole user opt-in. Everything else
+        # falls back to the native checkpoint-backed cache implementation.
+        adaln_live_fp8 = bool(
+            getattr(component_server_args, "minimax_h3_adaln_online", False)
+        )
         if adaln_cache_path is not None:
             if not is_minimax_h3:
                 raise ValueError(
@@ -524,39 +564,22 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                     "Ref2VA/transformer), not the Diffusers-layout one"
                 )
             if adaln_live_fp8:
-                unsupported = []
-                layerwise = component_server_args.should_configure_layerwise_offload_for_lazy_component(
-                    component_name
+                unsupported = _h3_live_fp8_incompatibilities(
+                    component_server_args,
+                    component_name,
+                    quant_spec.runtime_quant_config,
                 )
-                if component_server_args.tp_size != 2:
-                    unsupported.append("TP=2")
-                if not layerwise:
-                    unsupported.append("transformer layerwise offload")
-                if component_server_args.enable_torch_compile:
-                    unsupported.append("torch.compile disabled")
-                if component_server_args.enable_breakable_cuda_graph:
-                    unsupported.append("breakable CUDA graphs disabled")
-                if (
-                    component_server_args.cache_dit_config is not None
-                    or envs.SGLANG_CACHE_DIT_ENABLED
-                ):
-                    unsupported.append("Cache-DiT disabled")
-                if (
-                    component_server_args.lora_path is not None
-                    or component_server_args.lora_paths
-                    or component_server_args.allow_request_lora_paths
-                ):
-                    unsupported.append("LoRA disabled")
-                if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32:
-                    unsupported.append("match (not fp32) rebuild precision")
                 if unsupported:
-                    raise ValueError(
-                        "MiniMax H3 live-FP8 AdaLN prototype requires "
-                        + ", ".join(unsupported)
+                    logger.info(
+                        "MiniMax H3 AdaLN online uses native checkpoint rebuild "
+                        "instead of live-FP8 reuse: %s",
+                        ", ".join(unsupported),
                     )
-                # Load the real adaln_proj modules and quantize them exactly as
-                # ordinary eager FP8 does. Plans call their project_local methods
-                # later; no checkpoint file is retained as a compute source.
+                    adaln_live_fp8 = False
+            if adaln_live_fp8:
+                # The existing online flag explicitly opts into runtime-FP8
+                # module reuse on supported TP2/layerwise/eager configurations.
+                # Native rebuild remains available for all other configurations.
                 init_params["adaln_live_fp8"] = True
             else:
                 # Native mode keeps AdaLN modules pruned and streams raw BF16

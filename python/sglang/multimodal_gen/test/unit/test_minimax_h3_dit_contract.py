@@ -34,6 +34,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
 from sglang.multimodal_gen.runtime.layers.usp import _usp_input_all_to_all_packed_qkv
+from sglang.multimodal_gen.runtime.loader.component_loaders import (
+    transformer_loader as h3_transformer_loader,
+)
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     _needs_device_weight_postprocess,
 )
@@ -1210,6 +1213,97 @@ def test_live_fp8_retains_real_adaln_modules_and_selects_only_their_weights(
     assert permanent_parameters == adaln_parameters
     assert permanent_parameters
     assert all("adaln_cache" not in name for name in permanent_parameters)
+
+
+def _h3_live_server_args(**overrides):
+    fields = {
+        "tp_size": 2,
+        "enable_torch_compile": False,
+        "enable_breakable_cuda_graph": False,
+        "cache_dit_config": None,
+        "lora_path": None,
+        "lora_paths": None,
+        "allow_request_lora_paths": False,
+        "should_configure_layerwise_offload_for_lazy_component": (
+            lambda _component_name: True
+        ),
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def _h3_live_reasons(monkeypatch, server_args, runtime_quant_config):
+    monkeypatch.setattr(h3_transformer_loader.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(h3_transformer_loader.envs, "SGLANG_CACHE_DIT_ENABLED", False)
+    monkeypatch.setattr(
+        h3_transformer_loader.envs,
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32",
+        False,
+    )
+    return h3_transformer_loader._h3_live_fp8_incompatibilities(
+        server_args, "transformer", runtime_quant_config
+    )
+
+
+def test_online_option_selects_live_fp8_only_for_supported_configuration(
+    monkeypatch,
+):
+    reasons = _h3_live_reasons(monkeypatch, _h3_live_server_args(), Fp8Config())
+    assert reasons == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_reason"),
+    [
+        ({"tp_size": 1}, "TP != 2"),
+        (
+            {
+                "should_configure_layerwise_offload_for_lazy_component": (
+                    lambda _component_name: False
+                )
+            },
+            "transformer layerwise offload disabled",
+        ),
+        ({"enable_torch_compile": True}, "torch.compile enabled"),
+        ({"enable_breakable_cuda_graph": True}, "breakable CUDA graphs enabled"),
+        ({"cache_dit_config": {"enabled": True}}, "Cache-DiT enabled"),
+        ({"lora_path": "adapter.safetensors"}, "LoRA active"),
+    ],
+)
+def test_online_option_selects_native_fallback_for_incompatible_modes(
+    monkeypatch, overrides, expected_reason
+):
+    reasons = _h3_live_reasons(
+        monkeypatch, _h3_live_server_args(**overrides), Fp8Config()
+    )
+    assert expected_reason in reasons
+
+
+@pytest.mark.parametrize(
+    "runtime_quant_config",
+    [
+        None,
+        Fp8Config(is_checkpoint_fp8_serialized=True),
+        MXFP8Config(),
+    ],
+)
+def test_online_option_selects_native_fallback_for_other_quantization(
+    monkeypatch, runtime_quant_config
+):
+    reasons = _h3_live_reasons(
+        monkeypatch, _h3_live_server_args(), runtime_quant_config
+    )
+    assert "native or unsupported quantization" in reasons
+
+
+def test_live_fp8_has_no_secondary_environment_selector():
+    from sglang.multimodal_gen import envs as diffusion_envs
+
+    assert (
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_LIVE_FP8"
+        not in diffusion_envs.environment_variables
+    )
+    assert "SGLANG_H3_ADALN_LIVE_FP8" not in diffusion_envs.environment_variables
 
 
 def _adaln_budget_sizes() -> tuple[int, int, int]:
