@@ -1175,11 +1175,25 @@ class LayerwiseOffloadManager:
         except Exception:
             return None
 
+    def _keep_weight_resident(self, name: str) -> bool:
+        """Optional model-owned selective residency; default is fully streamed.
+
+        The callback receives the full parameter name relative to the model. It
+        is intentionally not a tensor-shape heuristic: quantized modules may
+        need their weight, bias, scales and original stride kept as one unit.
+        """
+        predicate = getattr(self.model, "layerwise_offload_keep_weight", None)
+        return bool(predicate(name)) if predicate is not None else False
+
     def _managed_parameter_bytes(self) -> int:
         total_bytes = 0
         for name, tensor in self.model.named_parameters():
             layer_idx = self._match_layer_idx(name)
-            if layer_idx is None or layer_idx >= self.num_layers:
+            if (
+                layer_idx is None
+                or layer_idx >= self.num_layers
+                or self._keep_weight_resident(name)
+            ):
                 continue
             local_tensor = self._to_local_tensor(tensor)
             total_bytes += local_tensor.numel() * local_tensor.element_size()
@@ -1413,7 +1427,11 @@ class LayerwiseOffloadManager:
         layer_groups: Dict[int, Dict[torch.dtype, List[Tuple[str, torch.Tensor]]]] = {}
         for name, tensor in self._named_parameters.items():
             layer_idx = self._match_layer_idx(name)
-            if layer_idx is None or layer_idx >= self.num_layers:
+            if (
+                layer_idx is None
+                or layer_idx >= self.num_layers
+                or self._keep_weight_resident(name)
+            ):
                 continue
             # Prepared-kernel caches retain their weight tensors. A streamed
             # parameter must opt out or every prefetched layer remains alive
@@ -1448,6 +1466,38 @@ class LayerwiseOffloadManager:
         finally:
             # failed allocations have no storage finalizer to return their allowance
             self._pin_budget.release(untracked_bytes)
+
+        self._place_selectively_permanent_weights()
+
+    def _place_selectively_permanent_weights(self) -> None:
+        """Place predicate-selected parameters once, preserving quantized layout.
+
+        They have no host-store metadata, so prefetch/release cannot rebind them.
+        The later model ``.to(device)`` becomes a no-op for these tensors rather
+        than a second copy whose layout is left to ``.to``'s preserve-format
+        heuristics. Non-layer selections (H3's final AdaLN) are included too.
+        """
+        placed_bytes = 0
+        placed = []
+        with torch.inference_mode(False), torch.no_grad():
+            for name, weight in self._named_parameters.items():
+                if not self._keep_weight_resident(name):
+                    continue
+                local_weight = self._to_local_tensor(weight)
+                if local_weight.device == self.device:
+                    continue
+                device_tensor = self._copy_to_device_keeping_layout(local_weight)
+                weight.data = self._wrap_for_target(weight, device_tensor)
+                placed_bytes += device_tensor.numel() * device_tensor.element_size()
+                placed.append(name)
+        if placed:
+            logger.info(
+                "Layerwise offload: %s keeps %d predicate-selected parameters "
+                "(%.2f MiB) permanently on the device with no host store.",
+                self._pin_component_name,
+                len(placed),
+                placed_bytes / 2**20,
+            )
 
     def _copy_to_device_keeping_layout(
         self, local_weight: torch.Tensor
@@ -1532,9 +1582,9 @@ class LayerwiseOffloadManager:
                         # below swaps that same object's storage for a (1,)
                         # placeholder, leaving the placeholder in the store.
                         # Keep an independent tensor over the mapped storage.
-                        self._mapped_cpu_weights[layer_idx][name] = (
-                            local_weight.detach().view_as(local_weight)
-                        )
+                        self._mapped_cpu_weights[layer_idx][
+                            name
+                        ] = local_weight.detach().view_as(local_weight)
                         self._weight_metadata[layer_idx][name] = {
                             "dtype": local_weight.dtype,
                             "shape": tuple(local_weight.shape),
@@ -2818,10 +2868,13 @@ class LayerwiseOffloadableModuleMixin:
             # MPS parks its own non-layer weights, scoped to subphases
             return
         managed = self._managed_layer_parameter_names()
+        keep_permanent = getattr(self, "layerwise_offload_keep_weight", None)
         resident = [
             (name, parameter)
             for name, parameter in self.named_parameters()
-            if name not in managed and parameter.device.type != "cpu"
+            if name not in managed
+            and parameter.device.type != "cpu"
+            and not (keep_permanent is not None and keep_permanent(name))
         ]
         holds = sum(p.numel() * p.element_size() for _, p in resident)
         if not force and holds <= self._device_headroom_bytes() * PARK_SIGNIFICANCE:

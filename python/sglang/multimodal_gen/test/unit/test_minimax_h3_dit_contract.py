@@ -1166,9 +1166,176 @@ def test_online_fp8_adaln_uses_native_checkpoint_projections(quant_config_cls):
     assert model.adaln_cache.weight_files == ["native-bf16.safetensors"]
     assert model.blocks[0].adaln_proj is None
     assert model.final_layer.adaln_proj is None
+    assert not any(
+        model.layerwise_offload_keep_weight(name)
+        for name, _ in model.named_parameters()
+    )
     assert isinstance(model.blocks[0].attn.qkv_proj.quant_method, Fp8LinearMethod)
     assert isinstance(model.time_embedder.proj_in.quant_method, UnquantizedLinearMethod)
     assert isinstance(model.final_layer.video_out.quant_method, UnquantizedLinearMethod)
+
+
+def test_live_fp8_retains_real_adaln_modules_and_selects_only_their_weights(
+    monkeypatch,
+):
+    """Live mode keeps its projection sources, unlike native checkpoint mode."""
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    monkeypatch.setattr(h3, "get_tp_world_size", lambda: 2)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    with torch.device("meta"):
+        model = MiniMaxH3DiTModel(
+            config=MiniMaxH3DiTConfig(),
+            hf_config={},
+            quant_config=Fp8Config(),
+            adaln_live_fp8=True,
+            adaln_max_plans=8,
+            adaln_plan_width=2,
+        )
+
+    assert model.adaln_cache.live_fp8
+    assert model.adaln_cache.weight_files is None
+    assert model.adaln_cache.max_plans == 8
+    assert model.adaln_cache.max_plan_width == 2
+    assert all(block.adaln_proj is not None for block in model.blocks)
+    assert model.final_layer.adaln_proj is not None
+    adaln_parameters = {
+        name for name, _ in model.named_parameters() if ".adaln_proj." in name
+    }
+    permanent_parameters = {
+        name
+        for name, _ in model.named_parameters()
+        if model.layerwise_offload_keep_weight(name)
+    }
+    assert permanent_parameters == adaln_parameters
+    assert permanent_parameters
+    assert all("adaln_cache" not in name for name in permanent_parameters)
+
+
+def _adaln_budget_sizes() -> tuple[int, int, int]:
+    """Measure a tiny model/cache through the production named-tensor path."""
+    parameters = {
+        "blocks.0.adaln_proj.linear.weight": torch.empty(
+            (2, 3), dtype=torch.float8_e4m3fn
+        ),
+        "blocks.0.adaln_proj.linear.bias": torch.empty(3, dtype=torch.bfloat16),
+        "blocks.0.adaln_proj.linear.weight_scale": torch.empty(1, dtype=torch.float32),
+        "final_layer.adaln_proj.linear.weight": torch.empty(
+            (1, 3), dtype=torch.float8_e4m3fn
+        ),
+        "final_layer.adaln_proj.linear.bias": torch.empty(2, dtype=torch.bfloat16),
+        "final_layer.adaln_proj.linear.weight_scale": torch.empty(
+            1, dtype=torch.float32
+        ),
+        # Must not contribute to the live-AdaLN payload.
+        "blocks.0.attn.qkv_proj.weight": torch.empty(100, dtype=torch.bfloat16),
+    }
+    buffers = (
+        ("plan_timesteps", torch.empty((1, 2), dtype=torch.float32)),
+        ("plan_lengths", torch.empty(1, dtype=torch.int64)),
+        ("block_params", torch.empty((1, 2, 1, 6), dtype=torch.bfloat16)),
+        ("final_params", torch.empty((1, 2, 2), dtype=torch.bfloat16)),
+    )
+    fixture = SimpleNamespace(
+        _adaln_live_fp8=True,
+        named_parameters=lambda: iter(parameters.items()),
+        named_buffers=lambda: iter(buffers),
+        adaln_cache=SimpleNamespace(named_buffers=lambda: iter(buffers)),
+        layerwise_offload_keep_weight=(
+            lambda name: MiniMaxH3DiTModel.layerwise_offload_keep_weight(fixture, name)
+        ),
+    )
+    return MiniMaxH3DiTModel._live_adaln_memory_sizes(fixture)
+
+
+def _tp_vote(monkeypatch, *, peer_available: int | None = None):
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    group = SimpleNamespace(cpu_group=object())
+    calls = []
+
+    def all_reduce(value, *, op, group):
+        assert op is torch.distributed.ReduceOp.MIN
+        assert group is group_cpu
+        calls.append(int(value[0].item()))
+        if peer_available is not None:
+            value[0].fill_(peer_available)
+            value[1].zero_()
+
+    group_cpu = group.cpu_group
+    monkeypatch.setattr(h3.torch.distributed, "all_reduce", all_reduce)
+    return group, calls
+
+
+def test_live_adaln_budget_accepts_exact_payload_slab_and_slack(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    payload, slab, slack = _adaln_budget_sizes()
+    # 6+6+4 block bytes, 3+4+4 final bytes; no ordinary-attention payload.
+    assert payload == 27
+    # FP32 timesteps + int64 lengths + BF16 block/final output tensors.
+    assert slab == 48
+    assert slack == h3._MINIMAX_H3_ADALN_LIVE_WORKSPACE_BYTES
+    group, calls = _tp_vote(monkeypatch)
+
+    h3._minimax_h3_live_adaln_budget_vote(
+        payload_bytes=payload,
+        slab_bytes=slab,
+        local_available_bytes=payload + slab + slack,
+        tp_group=group,
+    )
+    assert calls == [payload + slab + slack]
+
+
+def test_live_adaln_budget_rejects_insufficient_memory(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    payload, slab, slack = _adaln_budget_sizes()
+    required = payload + slab + slack
+    group, _ = _tp_vote(monkeypatch)
+
+    with pytest.raises(MemoryError) as exc:
+        h3._minimax_h3_live_adaln_budget_vote(
+            payload_bytes=payload,
+            slab_bytes=slab,
+            local_available_bytes=required - 1,
+            tp_group=group,
+        )
+    message = str(exc.value)
+    assert f"payload={payload} B" in message
+    assert f"slab={slab} B" in message
+    assert f"slack={slack} B" in message
+    assert f"available={required - 1} B" in message
+    assert f"required={required} B" in message
+    assert "no live offload placement or projection collective" in message
+
+    with pytest.raises(MemoryError) as no_group_exc:
+        h3._minimax_h3_live_adaln_budget_vote(
+            payload_bytes=payload,
+            slab_bytes=slab,
+            local_available_bytes=required,
+            tp_group=None,
+        )
+    assert "initialized TP group" in str(no_group_exc.value)
+    assert f"payload={payload} B" in str(no_group_exc.value)
+
+
+def test_live_adaln_budget_rejects_differing_tp_vote(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    payload, slab, slack = _adaln_budget_sizes()
+    required = payload + slab + slack
+    group, calls = _tp_vote(monkeypatch, peer_available=required - 1)
+
+    with pytest.raises(MemoryError) as exc:
+        h3._minimax_h3_live_adaln_budget_vote(
+            payload_bytes=payload,
+            slab_bytes=slab,
+            local_available_bytes=required + 1024,
+            tp_group=group,
+        )
+    assert calls == [required + 1024]
+    assert f"available={required - 1} B" in str(exc.value)
 
 
 @pytest.mark.parametrize("quant_config_cls", [Fp8Config, MXFP8Config])

@@ -1168,6 +1168,36 @@ class _ParkableResidentComponent(_ResidentComponent):
         self.non_layer = torch.nn.Parameter(torch.ones(2))
 
 
+class _ToyAdalnProjection(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = torch.nn.Module()
+        base = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        self.linear.weight = torch.nn.Parameter(base.t())
+        self.linear.bias = torch.nn.Parameter(torch.arange(3, dtype=torch.float32))
+        self.linear.weight_scale = torch.nn.Parameter(torch.ones(1))
+
+
+class _ToyFinalLayer(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.adaln_proj = _ToyAdalnProjection()
+
+
+class _SelectivePermanentResidentComponent(_ResidentComponent):
+    def __init__(self, n: int = 2) -> None:
+        super().__init__(n)
+        for block in self.blocks:
+            block.adaln_proj = _ToyAdalnProjection()
+        self.final_layer = _ToyFinalLayer()
+        self.non_layer = torch.nn.Parameter(torch.ones(2))
+
+    def layerwise_offload_keep_weight(self, name: str) -> bool:
+        return (name.startswith("blocks.") or name.startswith("final_layer.")) and (
+            ".adaln_proj." in name
+        )
+
+
 class _AuxiliaryResidentComponent(_ResidentComponent):
     layerwise_offload_dit_group_enabled = False
 
@@ -1887,15 +1917,15 @@ def test_mapped_layers_ship_through_the_courier(tmp_path, monkeypatch):
 
     manager.prefetch_layer(0, non_blocking=True)
     assert 0 in manager._courier_inflight, "an async prefetch hands the layer over"
-    assert 0 not in manager._gpu_layers, (
-        "the layer is not ready until its tensors are bound on this thread"
-    )
+    assert (
+        0 not in manager._gpu_layers
+    ), "the layer is not ready until its tensors are bound on this thread"
 
     manager.prefetch_layer(0, non_blocking=False)
     assert 0 in manager._gpu_layers and not manager._courier_inflight
-    assert torch.equal(model.blocks[0].weight.detach().cpu(), expected), (
-        "the bytes that went through the courier's slot must be the checkpoint's"
-    )
+    assert torch.equal(
+        model.blocks[0].weight.detach().cpu(), expected
+    ), "the bytes that went through the courier's slot must be the checkpoint's"
 
 
 def test_collected_mapped_weights_record_the_compute_stream(monkeypatch):
@@ -1939,9 +1969,9 @@ def test_the_courier_kill_switch_forces_the_synchronous_path(tmp_path, monkeypat
     manager.release_all()
     manager.prefetch_layer(0, non_blocking=True)
     assert not manager._courier_inflight and manager._mapped_courier is None
-    assert 0 in manager._gpu_layers, (
-        "with the courier disabled the direct synchronous path serves the layer"
-    )
+    assert (
+        0 in manager._gpu_layers
+    ), "with the courier disabled the direct synchronous path serves the layer"
 
 
 def test_release_all_drains_the_courier(tmp_path, monkeypatch):
@@ -2442,9 +2472,9 @@ def test_releasing_host_copies_restores_placeholders(monkeypatch):
     assert not comp._parked_non_layer_weights
     # Only the non-layer parameter must be restored; streamed layer weights are
     # intentionally left as placeholders by the layerwise manager.
-    assert comp.non_layer.shape != (1,), (
-        "non_layer left as a (1,) placeholder after host copies were released"
-    )
+    assert comp.non_layer.shape != (
+        1,
+    ), "non_layer left as a (1,) placeholder after host copies were released"
 
 
 def test_park_placeholders_are_shared(monkeypatch):
@@ -2821,6 +2851,99 @@ def test_small_pinned_stores_keep_using_the_pool(monkeypatch):
     tensor = layerwise_offload_mod._pinned_empty(1024, dtype=torch.float32)
     assert tensor.is_pinned()
     assert len(pooled) == 1
+
+
+# --- selective parameter residency ------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_only_predicate_selected_adaln_weights_escape_offload_and_parking(
+    monkeypatch,
+):
+    """AdaLN weights/scales stay live while every ordinary block weight streams.
+
+    If registration captures AdaLN in a consolidated host store, a later layer
+    release replaces the live tensors with placeholders and cache construction
+    silently no longer sees the current quantized modules. The non-layer parking
+    check covers the final projection's separate lifecycle.
+    """
+    _patch_fake_device(monkeypatch)
+    model = _SelectivePermanentResidentComponent()
+    model.configure_layerwise_offload(_server_args(performance_mode="memory"))
+    keep_names = {
+        name
+        for name, _ in model.named_parameters()
+        if model.layerwise_offload_keep_weight(name)
+    }
+    expected_keep = {
+        f"{prefix}.adaln_proj.linear.{suffix}"
+        for prefix in ("blocks.0", "blocks.1", "final_layer")
+        for suffix in ("weight", "bias", "weight_scale")
+    }
+    assert keep_names == expected_keep
+
+    managed = model.layerwise_offload_managers[0]
+    offloaded_names = {
+        name
+        for layer_metadata in managed._weight_metadata.values()
+        for name in layer_metadata
+    }
+    assert not keep_names & offloaded_names
+    assert offloaded_names == {
+        f"blocks.{layer}.{suffix}"
+        for layer in range(2)
+        for suffix in ("weight", "bias")
+    }
+
+    block_keep = {
+        name: parameter
+        for name, parameter in model.named_parameters()
+        if name in keep_names and name.startswith("blocks.")
+    }
+    pointers = {name: parameter.data_ptr() for name, parameter in block_keep.items()}
+    strides = {name: parameter.stride() for name, parameter in block_keep.items()}
+    values = {
+        name: parameter.detach().clone() for name, parameter in block_keep.items()
+    }
+    managed.release_all()
+    managed.prefetch_layer(0, non_blocking=False)
+    managed.release_layer(0, force=True)
+    for name, parameter in block_keep.items():
+        assert parameter.data_ptr() == pointers[name]
+        assert parameter.stride() == strides[name]
+        assert torch.equal(parameter, values[name])
+        assert managed.get_cpu_weight(name) is None
+
+    # Use real CUDA tensors for the resident/parked device transition. A direct
+    # Parameter.data assignment of a Meta tensor is rejected by this PyTorch
+    # version; that helper-specific limitation is not part of production logic.
+    parked_candidates = {
+        name: parameter
+        for name, parameter in model.named_parameters()
+        if name == "non_layer" or name.startswith("final_layer.adaln_proj.")
+    }
+    with torch.inference_mode(False), torch.no_grad():
+        for parameter in parked_candidates.values():
+            parameter.data = torch.empty_strided(
+                parameter.shape,
+                parameter.stride(),
+                dtype=parameter.dtype,
+                device="cuda",
+            )
+    model._host_park_copy = lambda parameter: torch.empty(
+        parameter.shape, dtype=parameter.dtype, device="cpu"
+    )
+    final_shapes = {
+        name: tuple(parameter.shape)
+        for name, parameter in parked_candidates.items()
+        if name.startswith("final_layer.")
+    }
+    model.park_non_layer_weights(force=True)
+
+    assert set(model._parked_non_layer_weights) == {"non_layer"}
+    assert tuple(parked_candidates["non_layer"].shape) == (1,)
+    for name, shape in final_shapes.items():
+        assert tuple(parked_candidates[name].shape) == shape
 
 
 # --- permanent residency lifetime -------------------------------------------

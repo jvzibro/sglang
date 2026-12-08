@@ -78,7 +78,9 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_part
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
+    get_tp_group,
     get_ulysses_ctx,
+    model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
@@ -163,6 +165,81 @@ logger = init_logger(__name__)
 _ARCH_DEFAULTS = MiniMaxH3DiTArchConfig()
 
 _NON_LORA_DELTA_SUFFIXES = (".diff", ".diff_b", ".set_weight")
+
+# Fixed, deliberately conservative per-rank workspace reserved before any live
+# AdaLN tensors move to CUDA. This is an admission budget, not a guarantee for
+# later activations, unusually large requests, or other pipeline stages.
+_MINIMAX_H3_ADALN_LIVE_WORKSPACE_BYTES = 2 * 1024**3
+
+
+def _live_adaln_budget_details(
+    *, payload_bytes: int, slab_bytes: int, slack_bytes: int, available_bytes: int
+) -> str:
+    return (
+        f"payload={payload_bytes} B ({payload_bytes / 2**20:.2f} MiB), "
+        f"slab={slab_bytes} B ({slab_bytes / 2**20:.2f} MiB), "
+        f"slack={slack_bytes} B ({slack_bytes / 2**20:.2f} MiB), "
+        f"available={available_bytes} B ({available_bytes / 2**20:.2f} MiB)"
+    )
+
+
+def _minimax_h3_live_adaln_budget_vote(
+    *,
+    payload_bytes: int,
+    slab_bytes: int,
+    local_available_bytes: int,
+    tp_group: Any | None,
+    slack_bytes: int = _MINIMAX_H3_ADALN_LIVE_WORKSPACE_BYTES,
+) -> None:
+    """MIN-reduce exact available bytes before selecting the live TP path."""
+    if tp_group is None or tp_group.cpu_group is None:
+        details = _live_adaln_budget_details(
+            payload_bytes=payload_bytes,
+            slab_bytes=slab_bytes,
+            slack_bytes=slack_bytes,
+            available_bytes=local_available_bytes,
+        )
+        message = (
+            "MiniMax H3 live-FP8 AdaLN requires an initialized TP group for "
+            f"its memory vote; conservatively rejected: local {details}"
+        )
+        logger.error(message)
+        raise MemoryError(message)
+
+    required_bytes = payload_bytes + slab_bytes + slack_bytes
+    local_fits = int(local_available_bytes >= required_bytes)
+    vote = torch.tensor(
+        [local_available_bytes, local_fits], dtype=torch.int64, device="cpu"
+    )
+    torch.distributed.all_reduce(
+        vote,
+        op=torch.distributed.ReduceOp.MIN,
+        group=tp_group.cpu_group,
+    )
+    agreed_available = int(vote[0].item())
+    agreed_fits = int(vote[1].item())
+    details = _live_adaln_budget_details(
+        payload_bytes=payload_bytes,
+        slab_bytes=slab_bytes,
+        slack_bytes=slack_bytes,
+        available_bytes=agreed_available,
+    )
+    if not agreed_fits or agreed_available < required_bytes:
+        message = (
+            "MiniMax H3 live-FP8 AdaLN memory budget rejected by TP MIN vote: "
+            f"{details}, required={required_bytes} B "
+            f"({required_bytes / 2**20:.2f} MiB); no live offload placement "
+            "or projection collective was entered"
+        )
+        logger.error(message)
+        raise MemoryError(message)
+    logger.info(
+        "MiniMax H3 live-FP8 AdaLN memory budget accepted by TP MIN vote: "
+        "%s, required=%d B (%.2f MiB)",
+        details,
+        required_bytes,
+        required_bytes / 2**20,
+    )
 
 
 def _reject_non_lora_delta_tensors(adapter: dict[str, torch.Tensor]) -> None:
@@ -1310,9 +1387,9 @@ def _minimax_h3_attention_core_impl(
             k,
             v,
             attn_impl=attention._attention_impl,
-            real_seq_len=cu_seqlens_host[1]
-            if cu_seqlens_host is not None
-            else max_seqlen,
+            real_seq_len=(
+                cu_seqlens_host[1] if cu_seqlens_host is not None else max_seqlen
+            ),
             ring_ws=ring_ws,
         )
     else:
@@ -2595,6 +2672,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         self, adapter: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
         """Project released-checkpoint AdaLN LoRAs onto pruned coordinates."""
+        if getattr(self, "_adaln_live_fp8", False) and adapter:
+            raise ValueError(
+                "MiniMax H3 live-FP8 AdaLN prototype does not support LoRA"
+            )
         _reject_non_lora_delta_tensors(adapter)
         if self._adaln_precomputed:
             _reject_adaln_lora(list(adapter))
@@ -2655,6 +2736,153 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         )
         return projected
 
+    def _live_adaln_projection_items(self) -> tuple[tuple[str, Any], ...]:
+        """The retained modules in the cache's established block/final order."""
+        projections = [
+            (f"blocks.{index}.adaln_proj", block.adaln_proj)
+            for index, block in enumerate(self.blocks)
+        ]
+        projections.append(("final_layer.adaln_proj", self.final_layer.adaln_proj))
+        missing = [name for name, projection in projections if projection is None]
+        if missing:
+            raise RuntimeError(
+                "MiniMax H3 live-FP8 AdaLN modules were pruned: " + ", ".join(missing)
+            )
+        return tuple(projections)
+
+    def layerwise_offload_keep_weight(self, name: str) -> bool:
+        """Model-owned opt-in used by generic offload; false in every other mode."""
+        return bool(
+            getattr(self, "_adaln_live_fp8", False)
+            and (name.startswith("blocks.") or name.startswith("final_layer."))
+            and ".adaln_proj." in name
+        )
+
+    def _validate_live_adaln_modules(
+        self, *, device: torch.device | None = None
+    ) -> tuple[Any, ...]:
+        """Fail closed unless the current modules are usable for an exact build."""
+        projections = []
+        for name, projection in self._live_adaln_projection_items():
+            linear = projection.linear
+            method = getattr(linear, "quant_method", None)
+            quant_config = getattr(method, "quant_config", None)
+            weight = getattr(linear, "weight", None)
+            bias = getattr(linear, "bias", None)
+            weight_scale = getattr(linear, "weight_scale", None)
+            if (
+                quant_config is None
+                or quant_config.get_name() != "fp8"
+                or getattr(quant_config, "is_checkpoint_fp8_serialized", True)
+                or getattr(quant_config, "weight_block_size", None) is not None
+                or getattr(quant_config, "activation_block_size", None) is not None
+                or getattr(quant_config, "activation_scheme", "dynamic") != "dynamic"
+                or getattr(method, "use_marlin", False)
+                or weight is None
+                or weight.dtype != torch.float8_e4m3fn
+                or weight.ndim != 2
+                or bias is None
+                or weight_scale is None
+            ):
+                raise ValueError(
+                    f"MiniMax H3 live-FP8 AdaLN requires {name}.linear to hold "
+                    "ordinary online dynamic FP8 weight/bias/scales after load; "
+                    "quantization-ignore, Marlin, serialized, block, and other "
+                    "quantization modes are unsupported"
+                )
+            if device is not None:
+                if device.type != "cuda":
+                    raise RuntimeError(
+                        "MiniMax H3 live-FP8 AdaLN plans must be built on CUDA; "
+                        f"the cache is on {device}"
+                    )
+                for suffix, tensor in (
+                    ("weight", weight),
+                    ("bias", bias),
+                    ("weight_scale", weight_scale),
+                ):
+                    if tensor.device != device or (
+                        suffix == "weight" and tuple(tensor.shape) == (1,)
+                    ):
+                        raise RuntimeError(
+                            "MiniMax H3 live-FP8 AdaLN tensor is not fully "
+                            f"CUDA-resident: {name}.linear.{suffix} is "
+                            f"{tuple(tensor.shape)} on {tensor.device}, expected "
+                            f"the real quantized tensor on {device}"
+                        )
+            projections.append(projection)
+        return tuple(projections)
+
+    def _live_adaln_memory_sizes(self) -> tuple[int, int, int]:
+        """Exact current TP-local payloads and all cache slab buffers."""
+        resident_bytes = sum(
+            parameter.numel() * parameter.element_size()
+            for name, parameter in self.named_parameters()
+            if self.layerwise_offload_keep_weight(name)
+        )
+        slab_names = {
+            "plan_timesteps",
+            "plan_lengths",
+            "block_params",
+            "final_params",
+        }
+        slab_bytes = sum(
+            buffer.numel() * buffer.element_size()
+            for name, buffer in self.adaln_cache.named_buffers()
+            if name in slab_names
+        )
+        return (
+            resident_bytes,
+            slab_bytes,
+            _MINIMAX_H3_ADALN_LIVE_WORKSPACE_BYTES,
+        )
+
+    def _check_live_adaln_memory_budget(self) -> None:
+        """Run before super().configure_layerwise_offload places any live tensor."""
+        payload_bytes, slab_bytes, slack_bytes = self._live_adaln_memory_sizes()
+        available_bytes = int(
+            current_platform.get_available_gpu_memory(empty_cache=False) * (1 << 30)
+        )
+        _minimax_h3_live_adaln_budget_vote(
+            payload_bytes=payload_bytes,
+            slab_bytes=slab_bytes,
+            local_available_bytes=available_bytes,
+            tp_group=(get_tp_group() if model_parallel_is_initialized() else None),
+            slack_bytes=slack_bytes,
+        )
+
+    def configure_layerwise_offload(self, server_args, **kwargs) -> None:
+        if getattr(self, "_adaln_live_fp8", False):
+            # Keep failure atomic: no AdaLN placement, consolidated stores, or
+            # projection all-gather is entered unless every TP rank has room.
+            self._check_live_adaln_memory_budget()
+        super().configure_layerwise_offload(server_args, **kwargs)
+        if not getattr(self, "_adaln_live_fp8", False):
+            return
+        if not is_layerwise_offloaded_module(self):
+            raise ValueError(
+                "MiniMax H3 live-FP8 AdaLN requires layerwise offload; "
+                "resident and whole-component-offload modes are unsupported"
+            )
+        cache = self.adaln_cache
+        device = cache.block_params.device
+        self._validate_live_adaln_modules(device=device)
+        resident_bytes = sum(
+            parameter.numel() * parameter.element_size()
+            for name, parameter in self.named_parameters()
+            if self.layerwise_offload_keep_weight(name)
+        )
+        slab_bytes = (
+            cache.block_params.numel() + cache.final_params.numel()
+        ) * cache.block_params.element_size()
+        logger.info(
+            "MiniMax H3 live-FP8 AdaLN: retained TP-local weights/bias/scales "
+            "stay permanently on CUDA (%.2f MiB); output slab %.2f MiB. "
+            "No native BF16 checkpoint reads or AdaLN weight release after load.",
+            resident_bytes / 2**20,
+            slab_bytes / 2**20,
+        )
+
     def prepare_adaln_plans(
         self, step_timesteps: list[torch.Tensor]
     ) -> torch.Tensor | None:
@@ -2673,7 +2901,23 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # Keying costs one D2H sync per plan; compute the keys once and share
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
-        if cache.weight_files is not None:
+        if cache.weight_files is not None or cache.live_fp8:
+            live_projections = None
+            if cache.live_fp8:
+                if (
+                    torch.compiler.is_compiling()
+                    or torch.cuda.is_current_stream_capturing()
+                    or envs.SGLANG_CACHE_DIT_ENABLED
+                    or hasattr(self, "_sglang_cache_dit_adapter")
+                ):
+                    raise RuntimeError(
+                        "MiniMax H3 live-FP8 AdaLN supports ordinary eager "
+                        "execution only; compile, CUDA-graph capture, and "
+                        "Cache-DiT are unsupported"
+                    )
+                live_projections = self._validate_live_adaln_modules(
+                    device=cache.block_params.device
+                )
 
             def embed(timesteps: torch.Tensor) -> torch.Tensor:
                 out = nn.functional.silu(self.time_embedder(timesteps))
@@ -2683,10 +2927,19 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     out = out.to(_BF16_DTYPE)
                 return out
 
-            cache.build(step_timesteps, embed=embed, keys=keys)
+            cache.build(
+                step_timesteps,
+                embed=embed,
+                keys=keys,
+                adaln_projs=live_projections,
+            )
         return cache.resolve_slots(step_timesteps, keys=keys)
 
     def validate_lora_layers(self, layer_names: list[str]) -> None:
+        if getattr(self, "_adaln_live_fp8", False) and layer_names:
+            raise ValueError(
+                "MiniMax H3 live-FP8 AdaLN prototype does not support LoRA"
+            )
         if self._adaln_precomputed:
             _reject_adaln_lora(layer_names)
 
@@ -2699,6 +2952,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         """
         cache = self.adaln_cache
         if cache is None:
+            return
+        if cache.live_fp8:
+            # The retained modules themselves receive the normal weight update;
+            # refresh_weight_derived_caches invalidates every derived plan. There
+            # is no checkpoint-backed rebuild source to validate or retarget.
             return
         if cache.weight_files is None:
             raise ValueError(
@@ -2741,7 +2999,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # rejected every source this cannot follow; anything else is a broken
         # call order rather than a deployment the cache can degrade through.
         self.validate_weight_update_source(weights_path=weights_path)
-        cache.weight_files = native_adaln_weight_files(weights_path)
+        if not cache.live_fp8:
+            cache.weight_files = native_adaln_weight_files(weights_path)
         cache.invalidate()
 
     def _adaln_memo_params(
@@ -2900,9 +3159,38 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         adaln_max_plans: int = 64,
         adaln_host_cache_bytes: int = 0,
         adaln_precision: str = "match",
+        adaln_live_fp8: bool = False,
     ) -> None:
         super().__init__(config=config, hf_config=hf_config)
         arch = self.config
+        if adaln_live_fp8:
+            live_quant_configs = (
+                list(quant_sub_configs(quant_config))
+                if quant_config is not None
+                else []
+            )
+            if (
+                adaln_cache_path is not None
+                or adaln_weight_files is not None
+                or adaln_precision != "match"
+                or not current_platform.is_cuda()
+                or get_tp_world_size() != 2
+                or not live_quant_configs
+                or any(
+                    config.get_name() != "fp8"
+                    or getattr(config, "is_checkpoint_fp8_serialized", True)
+                    or getattr(config, "weight_block_size", None) is not None
+                    or getattr(config, "activation_block_size", None) is not None
+                    or getattr(config, "activation_scheme", "dynamic") != "dynamic"
+                    for config in live_quant_configs
+                )
+            ):
+                raise ValueError(
+                    "MiniMax H3 live-FP8 AdaLN requires CUDA, TP=2, match "
+                    "precision, and ordinary online dynamic FP8 for every "
+                    "quantized linear (no serialized, block, MXFP8, or mixed "
+                    "quantization), without native checkpoint/sidecar sources"
+                )
         if (
             (adaln_cache_path is not None or adaln_weight_files is not None)
             and quant_config is not None
@@ -2920,14 +3208,19 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "FP8 with AdaLN rebuilt from native checkpoint weights"
             )
         if arch.adaln_curve_grid is not None and (
-            adaln_cache_path is not None or adaln_weight_files is not None
+            adaln_cache_path is not None
+            or adaln_weight_files is not None
+            or adaln_live_fp8
         ):
             raise ValueError(
                 "MiniMax H3 pruned curve checkpoints cannot use a separate AdaLN cache"
             )
         self._adaln_precomputed = (
-            adaln_cache_path is not None or adaln_weight_files is not None
+            adaln_cache_path is not None
+            or adaln_weight_files is not None
+            or adaln_live_fp8
         )
+        self._adaln_live_fp8 = adaln_live_fp8
         self.arch = arch
         if arch.checkpoint_uses_diffusers_layout:
             self.preprocess_loaded_state_dict = _diffusers_h3_checkpoint
@@ -3028,7 +3321,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     arch,
                     quant_config,
                     prefix=f"blocks.{index}",
-                    use_adaln_cache=self._adaln_precomputed,
+                    use_adaln_cache=(
+                        self._adaln_precomputed and not self._adaln_live_fp8
+                    ),
                     layer_index=index,
                 )
                 for index in range(arch.num_layers)
@@ -3043,7 +3338,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             arch,
             quant_config,
             prefix="final_layer",
-            use_adaln_cache=self._adaln_precomputed,
+            use_adaln_cache=(self._adaln_precomputed and not self._adaln_live_fp8),
         )
         pdd_heads = envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS
         if pdd_heads:
@@ -3062,6 +3357,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 max_plan_width=adaln_plan_width,
                 host_cache_bytes=adaln_host_cache_bytes,
                 precision=adaln_precision,
+                live_fp8=adaln_live_fp8,
             )
             if self._adaln_precomputed
             else None
@@ -3287,6 +3583,12 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 f"rope.inv_freq must stay fp32 after load, got {rope_inv_freq.dtype}."
             )
         if self.adaln_cache is not None:
+            if getattr(self, "_adaln_live_fp8", False):
+                # Quantization has already run by this loader hook. Verify that
+                # the retained modules really own runtime-FP8 tensors before any
+                # offload registration can replace ordinary block weights with
+                # placeholders; the CUDA-residency check runs after configure.
+                self._validate_live_adaln_modules()
             self.adaln_cache.load(self.video_patch_proj.weight.device)
 
     def _time_embedding(self, timesteps: torch.Tensor) -> torch.Tensor:
@@ -3619,6 +3921,16 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "MiniMaxH3DiTModel.forward received unexpected kwargs: "
                 f"{unexpected}; supported kwargs: "
                 f"{sorted(_FORWARD_SUPPORTED_KWARGS)}"
+            )
+        if getattr(self, "_adaln_live_fp8", False) and (
+            torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or envs.SGLANG_CACHE_DIT_ENABLED
+            or hasattr(self, "_sglang_cache_dit_adapter")
+        ):
+            raise RuntimeError(
+                "MiniMax H3 live-FP8 AdaLN supports ordinary eager execution "
+                "only; compile, CUDA-graph capture, and Cache-DiT are unsupported"
             )
 
         x = _required_kwarg(kwargs, "x")

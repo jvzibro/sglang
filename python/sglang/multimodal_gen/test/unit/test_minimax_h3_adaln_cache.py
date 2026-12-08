@@ -36,11 +36,12 @@ def _write_online_weights(
     *,
     omit: str | None = None,
     scale: float = 0.0,
+    dtype: torch.dtype = torch.float32,
 ) -> None:
     # State-machine tests only need checkpoint-compatible shapes (scale 0);
     # value-equality tests pass a nonzero scale for distinguishable outputs.
     def _fill(*shape: int) -> torch.Tensor:
-        return _weights_fill(*shape, scale=scale)
+        return _weights_fill(*shape, scale=scale).to(dtype)
 
     tensors: dict[str, torch.Tensor] = {}
     for layer in range(_ARCH.num_layers):
@@ -63,9 +64,10 @@ def _online_cache(
     omit: str | None = None,
     host_cache_bytes: int = 0,
     scale: float = 0.0,
+    dtype: torch.dtype = torch.float32,
 ) -> MiniMaxH3AdalnCache:
     weight_path = tmp_path / "model.safetensors"
-    _write_online_weights(weight_path, omit=omit, scale=scale)
+    _write_online_weights(weight_path, omit=omit, scale=scale, dtype=dtype)
     cache = MiniMaxH3AdalnCache(
         _ARCH,
         weight_files=[str(weight_path)],
@@ -79,6 +81,48 @@ def _online_cache(
 
 # One host-tier page for the tiny arch, in bytes (see MiniMaxH3AdalnHostTier).
 _PAGE_BYTES = (_ARCH.num_layers * _BLOCK_WIDTH + _FINAL_WIDTH) * 2
+
+
+class _LiveProjection:
+    """Mock the public projection boundary without requiring an FP8 device."""
+
+    def __init__(self, width: int, *, scale: float = 1.0) -> None:
+        self.weight = torch.nn.Parameter(
+            _weights_fill(width, _ARCH.time_embed_dim, scale=scale).bfloat16()
+        )
+        self.bias = torch.nn.Parameter(_weights_fill(width, scale=scale).bfloat16())
+        self.calls: list[int] = []
+        self.error: RuntimeError | None = None
+
+    def project_local(self, adaln_input: torch.Tensor) -> torch.Tensor:
+        self.calls.append(adaln_input.shape[0])
+        if self.error is not None:
+            raise self.error
+        return torch.nn.functional.linear(adaln_input, self.weight, self.bias)
+
+
+def _live_projections(
+    *, block_width: int = _BLOCK_WIDTH, final_width: int = _FINAL_WIDTH
+) -> list[_LiveProjection]:
+    return [
+        *(_LiveProjection(block_width) for _ in range(_ARCH.num_layers)),
+        _LiveProjection(final_width),
+    ]
+
+
+def _live_cache(*, max_plans: int = 2, max_plan_width: int = 2) -> MiniMaxH3AdalnCache:
+    cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        live_fp8=True,
+        max_plans=max_plans,
+        max_plan_width=max_plan_width,
+    )
+    cache.load(torch.device("cpu"))
+    return cache
+
+
+def _bf16_embed(timesteps: torch.Tensor) -> torch.Tensor:
+    return _embed(timesteps).bfloat16()
 
 
 def _reference_block(cache, index, plan, num_timesteps):
@@ -344,6 +388,114 @@ def test_precision_fp32_projects_in_fp32_then_stores_bf16(tmp_path):
         MiniMaxH3AdalnCache(_ARCH, weight_files=[str(weight_path)], precision="fp64")
 
 
+def test_live_projection_preserves_native_plan_m_and_output_order(
+    tmp_path, monkeypatch
+):
+    """Live modules must replace the source, not the projection/plan semantics.
+
+    A future rewrite that batches M=1 with M=2, reorders the timestep rows, or
+    quietly reopens native BF16 weights breaks the ordinary-projection contract
+    even when the resulting slab still has the expected shape.
+    """
+    native = _online_cache(tmp_path, scale=1.0, dtype=torch.bfloat16)
+    live = _live_cache()
+    plans = [torch.tensor([0.25]), torch.tensor([0.5, 0.75])]
+    native.build(plans, embed=_bf16_embed)
+    projections = _live_projections()
+
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_adaln_cache
+
+    def unexpected_checkpoint_read(*args, **kwargs):
+        raise AssertionError("live AdaLN reopened native checkpoint tensors")
+
+    monkeypatch.setattr(minimax_h3_adaln_cache, "safe_open", unexpected_checkpoint_read)
+    live.build(plans, embed=_bf16_embed, adaln_projs=projections)
+
+    assert live.weight_files is None
+    for projection in projections:
+        assert projection.calls == [1, 2]
+    assert live.resolve_slots(plans).tolist() == native.resolve_slots(plans).tolist()
+    torch.testing.assert_close(
+        (live.block_params, live.final_params),
+        (native.block_params, native.final_params),
+        rtol=0,
+        atol=0,
+        check_stride=True,
+    )
+    for plan, slot in zip(plans, live.resolve_slots(plans)):
+        # Compare the tuples actually consumed by block/final forward, not just
+        # the backing allocation's bytes.
+        torch.testing.assert_close(
+            (
+                live.block_all(cache_plan_index=slot, num_timesteps=plan.numel()),
+                live.final(slot, plan.numel()),
+            ),
+            (
+                native.block_all(cache_plan_index=slot, num_timesteps=plan.numel()),
+                native.final(slot, plan.numel()),
+            ),
+            rtol=0,
+            atol=0,
+            check_stride=True,
+        )
+
+
+def test_live_projection_uses_existing_tp_all_gather(monkeypatch):
+    """The gathered width/order is exactly the ordinary TP projection output."""
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_adaln_cache
+
+    cache = _live_cache(max_plans=1, max_plan_width=2)
+    local_block_width = _BLOCK_WIDTH // 2
+    local_final_width = _FINAL_WIDTH // 2
+    projections = _live_projections(
+        block_width=local_block_width, final_width=local_final_width
+    )
+    monkeypatch.setattr(minimax_h3_adaln_cache, "get_tp_world_size", lambda: 2)
+    monkeypatch.setattr(
+        minimax_h3_adaln_cache,
+        "tensor_model_parallel_all_gather",
+        lambda local: torch.cat((local, local + 0.25), dim=-1),
+    )
+    plan = torch.tensor([0.5, 1.0])
+    cache.build([plan], embed=_bf16_embed, adaln_projs=projections)
+    slot = cache.resolve_slots([plan])[0]
+
+    for layer, projection in enumerate(projections[:-1]):
+        local = torch.nn.functional.linear(
+            _bf16_embed(plan), projection.weight, projection.bias
+        )
+        expected = torch.cat((local, local + 0.25), dim=-1)
+        assert torch.equal(cache.block_params[slot, :2, layer], expected)
+    final_projection = projections[-1]
+    local_final = torch.nn.functional.linear(
+        _bf16_embed(plan), final_projection.weight, final_projection.bias
+    )
+    assert torch.equal(
+        cache.final_params[slot, :2],
+        torch.cat((local_final, local_final + 0.25), dim=-1),
+    )
+    assert all(projection.calls == [2] for projection in projections)
+
+
+def test_live_failed_projection_never_publishes_partial_plan():
+    """A later-layer failure must leave the reserved slot invisible and reusable."""
+    cache = _live_cache(max_plans=1, max_plan_width=1)
+    projections = _live_projections()
+    projections[1].error = RuntimeError("injected live projection failure")
+    plan = torch.tensor([0.5])
+
+    with pytest.raises(RuntimeError, match="injected live projection failure"):
+        cache.build([plan], embed=_bf16_embed, adaln_projs=projections)
+    with pytest.raises(ValueError, match="does not cover"):
+        cache.resolve_slots([plan])
+    assert cache._free_slots == [0]
+    assert cache.plan_lengths.tolist() == [0]
+
+    projections[1].error = None
+    cache.build([plan], embed=_bf16_embed, adaln_projs=projections)
+    assert cache.resolve_slots([plan]).tolist() == [0]
+
+
 def test_lora_guard_rejects_adaln_keys_in_cache_mode():
     from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
         MiniMaxH3DiTModel,
@@ -588,6 +740,39 @@ def test_online_cache_rejects_update_source_without_native_adaln(tmp_path):
     for weights_path in (str(diffusers_layout), str(tmp_path / "absent")):
         with pytest.raises(ValueError, match="no native adaln_proj"):
             model.validate_weight_update_source(weights_path=weights_path)
+
+
+def test_live_invalidation_rebuilds_from_updated_modules_without_retarget(
+    monkeypatch,
+):
+    """Invalidation drops outputs, never the retained modules or their residency."""
+    cache = _live_cache(max_plans=1, max_plan_width=1)
+    projections = _live_projections()
+    model = _cache_mode_model(cache)
+    plan = torch.tensor([0.5])
+    cache.build([plan], embed=_bf16_embed, adaln_projs=projections)
+
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    def unexpected_retarget(_path):
+        raise AssertionError("live invalidation retargeted native checkpoint files")
+
+    monkeypatch.setattr(h3, "native_adaln_weight_files", unexpected_retarget)
+    with torch.no_grad():
+        for projection in projections:
+            projection.weight.add_(0.125)
+    model.refresh_weight_derived_caches(weights_path=None)
+
+    assert cache.weight_files is None
+    with pytest.raises(ValueError, match="does not cover"):
+        cache.resolve_slots([plan])
+    cache.build([plan], embed=_bf16_embed, adaln_projs=projections)
+    slot = cache.resolve_slots([plan])[0]
+    for layer, projection in enumerate(projections[:-1]):
+        expected = torch.nn.functional.linear(
+            _bf16_embed(plan), projection.weight, projection.bias
+        )
+        assert torch.equal(cache.block_params[slot, :1, layer], expected)
 
 
 def test_disk_update_retargets_rebuild_source_and_drops_plans(tmp_path):

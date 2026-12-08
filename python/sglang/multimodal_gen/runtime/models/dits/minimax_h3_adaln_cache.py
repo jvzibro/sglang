@@ -6,8 +6,9 @@ from __future__ import annotations
 import os
 import struct
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Callable
+from typing import Any, Callable
 
 import msgspec
 import torch
@@ -400,9 +401,20 @@ class MiniMaxH3AdalnCache(nn.Module):
         max_plan_width: int = MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
         host_cache_bytes: int = 0,
         precision: str = "match",
+        live_fp8: bool = False,
     ) -> None:
         super().__init__()
-        if (path is None) == (weight_files is None):
+        if live_fp8:
+            if path is not None or weight_files is not None:
+                raise ValueError(
+                    "MiniMax H3 live-FP8 AdaLN cache reads retained modules, "
+                    "not a sidecar or native checkpoint files"
+                )
+            if precision != "match":
+                raise ValueError(
+                    "MiniMax H3 live-FP8 AdaLN cache requires match precision"
+                )
+        elif (path is None) == (weight_files is None):
             raise ValueError(
                 "MiniMax H3 AdaLN cache takes exactly one of path (prebuilt "
                 "sidecar) or weight_files (rebuild from the checkpoint)"
@@ -422,6 +434,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.path = path
         self.model_variant = model_variant
         self.weight_files = weight_files
+        self.live_fp8 = live_fp8
         self.max_plans = max_plans
         self.max_plan_width = max_plan_width
         self.num_layers = arch.num_layers
@@ -557,6 +570,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         *,
         embed: Callable[[torch.Tensor], torch.Tensor],
         keys: list[tuple[int, ...]] | None = None,
+        adaln_projs: Sequence[Any] | None = None,
     ) -> None:
         """Fill every plan this request will look up, in one streaming pass.
 
@@ -567,9 +581,12 @@ class MiniMaxH3AdalnCache(nn.Module):
         M == 1 (the GEMV path the first denoise step takes) differs in 69.
         Rebuilding a plan at any other batch size silently perturbs the output.
 
-        The pass reads all 50 adaln_proj layers regardless of how many plans are
+        The pass visits all 50 adaln_proj layers regardless of how many plans are
         missing, so a request builds everything it needs before denoising rather
-        than filling in step by step.
+        than filling in step by step. Native cache mode streams checkpoint
+        tensors; live-FP8 mode instead calls each retained module's public
+        ``project_local`` method on its current quantized weights. Live mode
+        never opens ``weight_files`` (and has none by construction).
         """
         if keys is None:
             keys = [_plan_key(timesteps) for timesteps in step_timesteps]
@@ -612,6 +629,11 @@ class MiniMaxH3AdalnCache(nn.Module):
                 self._host_tier.register_group(group_key=group_key, keys=wanted)
                 return
 
+        if self.live_fp8 and adaln_projs is None:
+            raise ValueError("MiniMax H3 live-FP8 rebuild requires retained modules")
+        if not self.live_fp8 and adaln_projs is not None:
+            raise ValueError("retained AdaLN modules require live_fp8=True")
+
         device = self.block_params.device
         pending_slots = self._allocate_slots(wanted=wanted, missing=missing)
         try:
@@ -631,12 +653,17 @@ class MiniMaxH3AdalnCache(nn.Module):
             # different N, so cuBLAS picks a different kernel and the outputs stop
             # matching. It also cuts per-rank checkpoint reads to 1/tp.
             tp_size = get_tp_world_size()
-            tp_rank = get_tp_rank() if tp_size > 1 else 0
 
             with _fp32_gemm_guard(enabled=self.precision == "fp32", device=device):
-                self._project_plans_from_checkpoint(
-                    slots, tp_size=tp_size, tp_rank=tp_rank, device=device
-                )
+                if self.live_fp8:
+                    self._project_plans_from_live_modules(
+                        slots, adaln_projs=adaln_projs, tp_size=tp_size
+                    )
+                else:
+                    tp_rank = get_tp_rank() if tp_size > 1 else 0
+                    self._project_plans_from_checkpoint(
+                        slots, tp_size=tp_size, tp_rank=tp_rank, device=device
+                    )
         except BaseException:
             # The pending slots never became visible (their lengths stayed
             # zero); hand them back so a retry does not leak capacity.
@@ -788,6 +815,66 @@ class MiniMaxH3AdalnCache(nn.Module):
             for slot, length, adaln_input in slots:
                 self.final_params[slot, :length] = project(adaln_input, weight, bias)
             del weight, bias
+
+    def _project_plans_from_live_modules(
+        self,
+        slots: list[tuple[int, int, torch.Tensor]],
+        *,
+        adaln_projs: Sequence[Any] | None,
+        tp_size: int,
+    ) -> None:
+        """Project through the current live FP8 modules, one original M at a time."""
+        assert adaln_projs is not None
+        if len(adaln_projs) != self.num_layers + 1:
+            raise ValueError(
+                "MiniMax H3 live-FP8 rebuild needs one retained projection per "
+                f"block plus the final layer, got {len(adaln_projs)}"
+            )
+
+        def project(
+            projection: Any,
+            adaln_input: torch.Tensor,
+            *,
+            length: int,
+            width: int,
+        ) -> torch.Tensor:
+            # This is the same public TP-local entry point the ordinary eager
+            # forward uses. In particular, do not substitute F.linear on native
+            # BF16 tensors: weight layout, scales, quantization and kernels all
+            # remain those of the current runtime module.
+            output = projection.project_local(adaln_input)
+            if tp_size > 1:
+                output = tensor_model_parallel_all_gather(output)
+            if (
+                output.dtype != _BF16_DTYPE
+                or output.device != self.block_params.device
+                or output.shape != (length, width)
+            ):
+                raise RuntimeError(
+                    "MiniMax H3 live-FP8 projection returned an incompatible "
+                    f"output: shape={tuple(output.shape)}, dtype={output.dtype}, "
+                    f"device={output.device}; expected {(length, width)}, "
+                    f"{_BF16_DTYPE} on {self.block_params.device}"
+                )
+            return output
+
+        for layer in range(self.num_layers):
+            projection = adaln_projs[layer]
+            for slot, length, adaln_input in slots:
+                self.block_params[slot, :length, layer] = project(
+                    projection,
+                    adaln_input,
+                    length=length,
+                    width=self.block_width,
+                )
+        projection = adaln_projs[-1]
+        for slot, length, adaln_input in slots:
+            self.final_params[slot, :length] = project(
+                projection,
+                adaln_input,
+                length=length,
+                width=self.final_width,
+            )
 
     def resolve_slots(
         self,

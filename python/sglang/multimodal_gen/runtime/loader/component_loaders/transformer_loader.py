@@ -483,6 +483,13 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             comfy_quant_key_filter if quant_spec.uses_comfy_layer_markers else None
         )
         adaln_cache_path = component_server_args.minimax_h3_adaln_cache_path
+        adaln_live_fp8 = bool(envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_LIVE_FP8)
+        if adaln_live_fp8 and not component_server_args.minimax_h3_adaln_online:
+            raise ValueError(
+                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_LIVE_FP8=1 requires explicit "
+                "--minimax-h3-adaln-online true; it does not auto-select "
+                "online AdaLN or act as an optimization by itself"
+            )
         if adaln_cache_path is not None:
             if not is_minimax_h3:
                 raise ValueError(
@@ -516,9 +523,45 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                     "MiniMax H3 checkpoint (FL2VA/transformer or "
                     "Ref2VA/transformer), not the Diffusers-layout one"
                 )
-            # Keep the weights off-device; the model rebuilds the AdaLN
-            # outputs from the checkpoint for each request's timestep plan.
-            init_params["adaln_weight_files"] = safetensors_list
+            if adaln_live_fp8:
+                unsupported = []
+                layerwise = component_server_args.should_configure_layerwise_offload_for_lazy_component(
+                    component_name
+                )
+                if component_server_args.tp_size != 2:
+                    unsupported.append("TP=2")
+                if not layerwise:
+                    unsupported.append("transformer layerwise offload")
+                if component_server_args.enable_torch_compile:
+                    unsupported.append("torch.compile disabled")
+                if component_server_args.enable_breakable_cuda_graph:
+                    unsupported.append("breakable CUDA graphs disabled")
+                if (
+                    component_server_args.cache_dit_config is not None
+                    or envs.SGLANG_CACHE_DIT_ENABLED
+                ):
+                    unsupported.append("Cache-DiT disabled")
+                if (
+                    component_server_args.lora_path is not None
+                    or component_server_args.lora_paths
+                    or component_server_args.allow_request_lora_paths
+                ):
+                    unsupported.append("LoRA disabled")
+                if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32:
+                    unsupported.append("match (not fp32) rebuild precision")
+                if unsupported:
+                    raise ValueError(
+                        "MiniMax H3 live-FP8 AdaLN prototype requires "
+                        + ", ".join(unsupported)
+                    )
+                # Load the real adaln_proj modules and quantize them exactly as
+                # ordinary eager FP8 does. Plans call their project_local methods
+                # later; no checkpoint file is retained as a compute source.
+                init_params["adaln_live_fp8"] = True
+            else:
+                # Native mode keeps AdaLN modules pruned and streams raw BF16
+                # checkpoint tensors for each request's timestep plan.
+                init_params["adaln_weight_files"] = safetensors_list
             init_params["adaln_plan_width"] = (
                 component_server_args.minimax_h3_adaln_plan_width
                 if component_server_args.minimax_h3_adaln_plan_width is not None
@@ -538,7 +581,8 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             init_params["adaln_precision"] = (
                 "fp32" if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32 else "match"
             )
-            checkpoint_key_filter = _minimax_h3_adaln_cache_key_filter
+            if not adaln_live_fp8:
+                checkpoint_key_filter = _minimax_h3_adaln_cache_key_filter
 
         runtime_quant_config = init_params["quant_config"]
         if runtime_quant_config is not None:
