@@ -232,6 +232,46 @@ mean profitable:
 - **TP beyond 2 ranks** rarely improves image-DiT latency: the per-block
   all-reduce grows with rank count faster than the GEMM savings.
 
+### Single-node TP without GPU P2P
+
+Check both the P2P capability of the particular GPU pair and the NCCL transport.
+When direct peer access is unavailable, peer-partial TP correctly falls back to
+NCCL. It does not follow that disabling shared-memory transport on that host is
+a sound fallback. An explicit `NCCL_SHM_DISABLE=1` may force NCCL to use
+`NET/Socket` instead of its working same-host SHM transport, magnifying the
+already expensive all-reduces.
+
+Leave `NCCL_SHM_DISABLE` unset where the host and driver support SHM. Do not
+suppress one host's failing transport in every deployment, nor force a special
+peer-partial path by invalidating the P2P cache. Diagnose local transport
+failures separately, and use `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT` to check
+the actual NCCL route rather than assuming GPU pairs have peer access.
+
+On one such host with two RTX 5090s, FP8 MiniMax-H3 and TP2, changing only
+`NCCL_SHM_DISABLE` produced these results (RTX 5090 partitioning remained
+identical; direct P2P probes returned false in both directions):
+
+| Transport configuration | Denoise | Total server time | Client median |
+| --- | ---: | ---: | ---: |
+| `NCCL_SHM_DISABLE=1` | 21.61 s | 24.10 s | 25.05 s |
+| Default, with SHM available | 9.99 s | 12.44 s | 13.03 s |
+
+A second run of the same default transport again gave a 13.03 s client median
+and 9.96-9.97 s Denoise on its three measured requests. For the same FP8
+backend and fixed sample, the decoded video and audio from these two transport
+configurations were identical (raw MSE was zero). That checks this particular
+case, rather than promising bitwise equality for every NCCL version or driver.
+
+This is a **transport configuration result**, not a claim of a new all-reduce
+implementation or a universal TP2 speedup. The comparison used the same
+672x384 / 107-frame / eight-step request modifier, seed 1101, concurrency 1,
+one full warmup and three measured requests in the official multimodal serving
+benchmark. Client latency includes the one-second video polling interval; use
+server-side Denoise and per-step times for the finer-grained comparison.
+Recheck the generated media when crossing a quality or precision boundary, and
+do not extrapolate this configuration result to another driver, GPU topology,
+or precision format.
+
 ## Pipeline parallelism
 
 `--pp-size P` splits the DiT's repeated blocks into `P` contiguous, near-equal

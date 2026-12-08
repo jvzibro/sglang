@@ -29,9 +29,26 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+
+def _warn_if_tp_disables_shm(server_args) -> None:
+    """Notice a transport choice that can make same-host TP unexpectedly slow."""
+    if (
+        (getattr(server_args, "tp_size", None) or 1) <= 1
+        or (getattr(server_args, "nnodes", None) or 1) > 1
+        or not get_bool_env_var("NCCL_SHM_DISABLE")
+    ):
+        return
+    logger.warning(
+        "MiniMax-H3 TP on a single host has SHM disabled by "
+        "NCCL_SHM_DISABLE. Without GPU P2P, this can force NCCL onto "
+        "NET/Socket and substantially degrade latency. Keep SHM available "
+        "where supported and diagnose host-specific transport failures separately."
+    )
 
 
 @dataclass
@@ -314,6 +331,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                     "pass --enable-torch-compile false"
                 )
         selected_backend = self.resolve_transformer_attention_backend(server_args)
+        _warn_if_tp_disables_shm(server_args)
         if int(server_args.ring_degree or 1) > 1 and selected_backend not in (
             AttentionBackendEnum.FA,
             AttentionBackendEnum.AITER,
