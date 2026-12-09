@@ -1236,6 +1236,17 @@ def extend_attention_fwd(
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
         _get_block_sizes_for_extend_attention(Lq, Lv)
     )
+    # FP4-MX prefix decodes to BF16. With an FP16 query, the mixed-dot FP32
+    # operand layout makes N128 exceed SM120's shared-memory budget.
+    if (
+        current_arch().is_sm(12)
+        and k_scale_buffer is not None
+        and q_extend.dtype == torch.float16
+        and Lq <= 128
+        and Lv <= 128
+        and BLOCK_N == 128
+    ):
+        BLOCK_N = 64
 
     USE_CUSTOM_MASK = custom_mask is not None
     # Skip custom mask for prefix part
@@ -1938,6 +1949,17 @@ def extend_attention_fwd_unified(
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
         _get_block_sizes_for_extend_attention(Lq, Lv)
     )
+    # Mixed FP16-query/FP4-MX-prefix dots use FP32 operands. As in the
+    # two-stage path, N64 keeps those operands within SM120 shared memory.
+    if (
+        current_arch().is_sm(12)
+        and k_scale_buffer is not None
+        and q.dtype == torch.float16
+        and Lq <= 128
+        and Lv <= 128
+        and BLOCK_N == 128
+    ):
+        BLOCK_N = 64
     if _is_gfx95 and Lq <= 128 and Lv <= 128 and BLOCK_N == 64:
         # gfx950, head_dim <= 128: each workgroup streams the whole prefix, so a 256-row query tile
         # cuts the KV bytes read per query row 4x. BLOCK_N, and so the reduction order, is unchanged:
