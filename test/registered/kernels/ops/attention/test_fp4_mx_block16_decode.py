@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import torch
 
@@ -12,6 +14,7 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-s
     "batch,heads,kv_heads,dim,page_size,seq_lens",
     [
         (2, 8, 8, 64, 1, (5, 37)),
+        (2, 8, 8, 128, 1, (5, 37)),
         (2, 32, 8, 128, 1, (5, 37)),
         (2, 4, 2, 80, 1, (5, 37)),
         (2, 16, 4, 128, 16, (5, 37)),
@@ -116,3 +119,7 @@ def test_fp4_decode_matches_plain_bf16(
             torch.testing.assert_close(
                 actual_value, expected_value, rtol=1e-5, atol=1e-5, equal_nan=True
             )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

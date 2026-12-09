@@ -34,6 +34,8 @@ from sglang.kernels.ops.attention.score_mod import (
 )
 from sglang.kernels.ops.kvcache.fp4_mx_block16 import (
     dequantize_fp4_mx_block16_value,
+    has_canonical_fp4_mx_layout,
+    load_fp4_mx_block16_tile,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
@@ -264,11 +266,69 @@ def tanh(x):
     return 2 * tl.sigmoid(2 * x) - 1
 
 
+def _can_use_compact_fp4_tiles(q, k, v, k_scales, v_scales, page_size, has_mla):
+    """Limit the specialized read to the layout validated by the backend."""
+    return (
+        not _is_hip
+        and not has_mla
+        and q.is_cuda
+        and q.dtype == torch.bfloat16
+        and q.shape[-1] == 128
+        and k.shape[-1] == 64
+        and v.shape[-1] == 64
+        and page_size == 1
+        and has_canonical_fp4_mx_layout(k, v, k_scales, v_scales)
+    )
+
+
+def _fp4_tile_is_aligned(payload, scales, slot_stride, head_stride):
+    return (
+        payload.data_ptr() % 16 == 0
+        and slot_stride % 16 == 0
+        and head_stride % 16 == 0
+        and scales.data_ptr() % 8 == 0
+        and scales.stride(0) % 8 == 0
+    )
+
+
 @triton.jit
 def _load_fp4mx_cache_tile(
-    buffer, scales, packed_offsets, scale_offsets, logical_dim_offsets, mask
+    buffer,
+    scales,
+    packed_offsets,
+    scale_offsets,
+    logical_dim_offsets,
+    mask,
+    token_indices=None,
+    valid_tokens=None,
+    cur_kv_head=None,
+    stride_buf_slot=0,
+    stride_buf_head=0,
+    stride_scale_slot=0,
+    stride_scale_head=0,
+    BLOCK_N: tl.constexpr = 32,
+    LOGICAL_DIM: tl.constexpr = 128,
+    COMPACT_TILE: tl.constexpr = False,
+    TRANSPOSED: tl.constexpr = False,
+    ALIGNED_LOAD: tl.constexpr = False,
 ):
-    """Load packed bytes/scales and return logical BF16 K/V values."""
+    """Load one FP4-MX tile, optionally in its contiguous packed representation."""
+    if COMPACT_TILE:
+        return load_fp4_mx_block16_tile(
+            buffer,
+            scales,
+            token_indices,
+            valid_tokens,
+            cur_kv_head,
+            stride_buf_slot,
+            stride_buf_head,
+            stride_scale_slot,
+            stride_scale_head,
+            BLOCK_N=BLOCK_N,
+            LOGICAL_DIM=LOGICAL_DIM,
+            TRANSPOSED=TRANSPOSED,
+            ALIGNED_LOAD=ALIGNED_LOAD,
+        )
     packed = tl.load(buffer + packed_offsets, mask=mask, other=0)
     scale_offset = tl.load(scales + scale_offsets, mask=mask, other=127)
     low = dequantize_fp4_mx_block16_value(packed & 0x0F, scale_offset)
@@ -325,6 +385,9 @@ def _fwd_kernel_stage1(
     FP4_K_ROW_STRIDE=0,
     FP4_V_ROW_STRIDE=0,
     IS_FP4: tl.constexpr = False,
+    FP4_COMPACT_TILE: tl.constexpr = False,
+    FP4_K_ALIGNED_LOAD: tl.constexpr = False,
+    FP4_V_ALIGNED_LOAD: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -411,6 +474,18 @@ def _fwd_kernel_stage1(
                     scale_offs_k,
                     offs_d[None, :],
                     mask_k,
+                    token_indices=kv_loc,
+                    valid_tokens=offs_n < split_kv_end,
+                    cur_kv_head=cur_kv_head,
+                    stride_buf_slot=stride_buf_kbs,
+                    stride_buf_head=stride_buf_kh,
+                    stride_scale_slot=FP4_K_ROW_STRIDE,
+                    stride_scale_head=Lk // 16,
+                    COMPACT_TILE=FP4_COMPACT_TILE,
+                    TRANSPOSED=False,
+                    ALIGNED_LOAD=FP4_K_ALIGNED_LOAD,
+                    BLOCK_N=BLOCK_N,
+                    LOGICAL_DIM=Lk,
                 )
             else:
                 k = tl.load(K_Buffer + packed_offs_k, mask=mask_k, other=0.0)
@@ -473,6 +548,18 @@ def _fwd_kernel_stage1(
                     scale_offs_v,
                     offs_dv[None, :],
                     mask_v,
+                    token_indices=kv_loc,
+                    valid_tokens=offs_n < split_kv_end,
+                    cur_kv_head=cur_kv_head,
+                    stride_buf_slot=stride_buf_vbs,
+                    stride_buf_head=stride_buf_vh,
+                    stride_scale_slot=FP4_V_ROW_STRIDE,
+                    stride_scale_head=Lv // 16,
+                    COMPACT_TILE=FP4_COMPACT_TILE,
+                    TRANSPOSED=False,
+                    ALIGNED_LOAD=FP4_V_ALIGNED_LOAD,
+                    BLOCK_N=BLOCK_N,
+                    LOGICAL_DIM=Lv,
                 )
             else:
                 v = tl.load(V_Buffer + packed_offs_v, mask=mask_v, other=0.0)
@@ -573,6 +660,15 @@ def _decode_att_m_fwd(
         score_mod, aux_tensors
     )
 
+    fp4_compact_tiles = is_fp4 and _can_use_compact_fp4_tiles(
+        q, k_buffer, v_buffer, k_fp4_scales, v_fp4_scales, page_size, False
+    )
+    fp4_k_aligned = fp4_compact_tiles and _fp4_tile_is_aligned(
+        k_buffer, k_fp4_scales, k_slot_stride, k_head_stride
+    )
+    fp4_v_aligned = fp4_compact_tiles and _fp4_tile_is_aligned(
+        v_buffer, v_fp4_scales, v_slot_stride, v_head_stride
+    )
     _fwd_kernel_stage1[grid](
         q,
         k_buffer,
@@ -620,6 +716,9 @@ def _decode_att_m_fwd(
         FP4_K_ROW_STRIDE=fp4_k_row_stride,
         FP4_V_ROW_STRIDE=fp4_v_row_stride,
         IS_FP4=is_fp4,
+        FP4_COMPACT_TILE=fp4_compact_tiles,
+        FP4_K_ALIGNED_LOAD=fp4_k_aligned,
+        FP4_V_ALIGNED_LOAD=fp4_v_aligned,
     )
 
 
@@ -681,6 +780,9 @@ def _fwd_grouped_kernel_stage1(
     FP4_K_ROW_STRIDE=0,
     FP4_V_ROW_STRIDE=0,
     IS_FP4: tl.constexpr = False,
+    FP4_COMPACT_TILE: tl.constexpr = False,
+    FP4_K_ALIGNED_LOAD: tl.constexpr = False,
+    FP4_V_ALIGNED_LOAD: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -835,6 +937,18 @@ def _fwd_grouped_kernel_stage1(
                         scale_offs_k,
                         offs_d[:, None],
                         mask_k,
+                        token_indices=kv_loc,
+                        valid_tokens=offs_n < split_kv_end,
+                        cur_kv_head=cur_kv_head,
+                        stride_buf_slot=stride_buf_kbs,
+                        stride_buf_head=stride_buf_kh,
+                        stride_scale_slot=FP4_K_ROW_STRIDE,
+                        stride_scale_head=Lk // 16,
+                        BLOCK_N=BLOCK_N,
+                        LOGICAL_DIM=Lk,
+                        COMPACT_TILE=FP4_COMPACT_TILE,
+                        TRANSPOSED=True,
+                        ALIGNED_LOAD=FP4_K_ALIGNED_LOAD,
                     )
                 else:
                     k = tl.load(K_Buffer + packed_offs_k, mask=mask_k, other=0.0)
@@ -957,6 +1071,18 @@ def _fwd_grouped_kernel_stage1(
                             scale_offs_v,
                             offs_dv[None, :],
                             mask_v,
+                            token_indices=kv_loc,
+                            valid_tokens=offs_n < split_kv_end,
+                            cur_kv_head=cur_kv_head,
+                            stride_buf_slot=stride_buf_vbs,
+                            stride_buf_head=stride_buf_vh,
+                            stride_scale_slot=FP4_V_ROW_STRIDE,
+                            stride_scale_head=Lv // 16,
+                            BLOCK_N=BLOCK_N,
+                            LOGICAL_DIM=Lv,
+                            COMPACT_TILE=FP4_COMPACT_TILE,
+                            TRANSPOSED=False,
+                            ALIGNED_LOAD=FP4_V_ALIGNED_LOAD,
                         )
                     else:
                         v = tl.load(V_Buffer + packed_offs_v, mask=mask_v, other=0.0)
@@ -1113,6 +1239,15 @@ def _decode_grouped_att_m_fwd(
         score_mod, aux_tensors
     )
 
+    fp4_compact_tiles = is_fp4 and _can_use_compact_fp4_tiles(
+        q, k_buffer, v_buffer, k_fp4_scales, v_fp4_scales, page_size, has_mla
+    )
+    fp4_k_aligned = fp4_compact_tiles and _fp4_tile_is_aligned(
+        k_buffer, k_fp4_scales, k_slot_stride, k_head_stride
+    )
+    fp4_v_aligned = fp4_compact_tiles and _fp4_tile_is_aligned(
+        v_buffer, v_fp4_scales, v_slot_stride, v_head_stride
+    )
     _fwd_grouped_kernel_stage1[grid](
         q,
         k_buffer,
@@ -1173,6 +1308,9 @@ def _decode_grouped_att_m_fwd(
         FP4_K_ROW_STRIDE=fp4_k_row_stride,
         FP4_V_ROW_STRIDE=fp4_v_row_stride,
         IS_FP4=is_fp4,
+        FP4_COMPACT_TILE=fp4_compact_tiles,
+        FP4_K_ALIGNED_LOAD=fp4_k_aligned,
+        FP4_V_ALIGNED_LOAD=fp4_v_aligned,
         **extra_kargs,
     )
 

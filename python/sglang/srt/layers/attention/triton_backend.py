@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.metadata_hip import (
 from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
     mla_kv_pack_quantize_fp8,
 )
+from sglang.kernels.ops.kvcache.fp4_mx_block16 import has_canonical_fp4_mx_layout
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -527,7 +528,10 @@ class TritonAttnBackend(AttentionBackend):
     def _uses_fp4_mx_block16_decode(self) -> bool:
         """Keep MLA and window-sub-pool configurations on the existing reader."""
         return (
-            getattr(getattr(self.token_to_kv_pool, "quant_method", None), "name", None)
+            _is_cuda
+            and getattr(
+                getattr(self.token_to_kv_pool, "quant_method", None), "name", None
+            )
             == "fp4_mx_block16"
             and not self.use_mla
             and not self.runner_ids.window_sub_pools
@@ -2634,10 +2638,33 @@ class TritonAttnBackend(AttentionBackend):
 
     def _decode_kv_tensors(self, layer):
         """Return K/V and optional FP4-MX scales without allocating a pool copy."""
+        kv = self.kv_layers.read(layer.layer_id)
         if self.fp4_mx_block16_decode:
-            kv = self.kv_layers.read(layer.layer_id)
-            return kv.view.get_raw_kv_buffer(kv.view_layer_id)
-        k, v = self.kv_layers.read(layer.layer_id).kv()
+            view = kv.view
+            qk_dim = getattr(layer, "qk_head_dim", None)
+            v_dim = getattr(layer, "v_head_dim", None)
+            get_raw = getattr(view, "get_raw_kv_buffer", None)
+            layer_matches = (
+                qk_dim is not None
+                and qk_dim > 0
+                and qk_dim % 16 == 0
+                and v_dim is not None
+                and v_dim > 0
+                and v_dim % 16 == 0
+                and getattr(getattr(view, "quant_method", None), "name", None)
+                == "fp4_mx_block16"
+            )
+            if callable(get_raw) and layer_matches:
+                k, v, k_scales, v_scales = get_raw(kv.view_layer_id)
+                if (
+                    has_canonical_fp4_mx_layout(k, v, k_scales, v_scales)
+                    and k.shape[-1] * 2 == qk_dim
+                    and v.shape[-1] * 2 == v_dim
+                ):
+                    return k, v, k_scales, v_scales
+        # Raw read is an optimization only. Unknown views/layouts, unsupported
+        # dimensions, and ordinary caches use the original eager reader.
+        k, v = kv.kv()
         return k, v, None, None
 
     def forward_decode(
