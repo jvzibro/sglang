@@ -300,6 +300,7 @@ class TritonAttnBackend(AttentionBackend):
         # verify degrades linearly with prefix length.
         self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        self.fp4_mx_block16_decode = self._uses_fp4_mx_block16_decode()
         # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
         # GQA with exactly one TP-local KV head.
         self.use_verify_shared_kv = _should_use_verify_shared_kv(
@@ -523,6 +524,15 @@ class TritonAttnBackend(AttentionBackend):
         window = model_window if window is None else window
         return {} if window is None else {name: window}
 
+    def _uses_fp4_mx_block16_decode(self) -> bool:
+        """Keep MLA and window-sub-pool configurations on the existing reader."""
+        return (
+            getattr(getattr(self.token_to_kv_pool, "quant_method", None), "name", None)
+            == "fp4_mx_block16"
+            and not self.use_mla
+            and not self.runner_ids.window_sub_pools
+        )
+
     def _value_widths(self, model_runner: ModelRunner) -> Tuple[int, Tuple[int, ...]]:
         """The value width of the shared decode scratch (the full layers'), and
         every other value width this runner's layers read."""
@@ -554,6 +564,9 @@ class TritonAttnBackend(AttentionBackend):
             # unions mamba2 (NemotronH/FalconH1/...), hybrid-GDN, kimi-linear, and
             # linear-attn specs, so we ask get_v_head_dim() instead of indexing
             # layer 0, which is not guaranteed to be a full-attention layer.
+            return pool.get_v_head_dim(), ()
+        if self.fp4_mx_block16_decode:
+            # Read logical width without dequantizing the packed pool at setup.
             return pool.get_v_head_dim(), ()
         # Use start_layer instead of 0 to handle pipeline parallelism.
         # In PP, start_layer may be > 0, so layer 0 isn't in this stage's buffer.
@@ -2619,6 +2632,14 @@ class TritonAttnBackend(AttentionBackend):
 
         return o
 
+    def _decode_kv_tensors(self, layer):
+        """Return K/V and optional FP4-MX scales without allocating a pool copy."""
+        if self.fp4_mx_block16_decode:
+            kv = self.kv_layers.read(layer.layer_id)
+            return kv.view.get_raw_kv_buffer(kv.view_layer_id)
+        k, v = self.kv_layers.read(layer.layer_id).kv()
+        return k, v, None, None
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -2797,10 +2818,13 @@ class TritonAttnBackend(AttentionBackend):
                 device=q.device,
             )
             self.forward_metadata.attn_lse.fill_(-float("inf"))
+            decode_k, decode_v, k_fp4_scales, v_fp4_scales = self._decode_kv_tensors(
+                layer
+            )
             self.decode_attention_fwd(
                 q_for_decode,
-                self.kv_layers.read(layer.layer_id).key(),
-                self.kv_layers.read(layer.layer_id).value(),
+                decode_k,
+                decode_v,
                 o_for_decode,
                 kv_indptr,
                 kv_indices,
@@ -2821,6 +2845,8 @@ class TritonAttnBackend(AttentionBackend):
                 lean_locks=self.forward_metadata.lean_locks,
                 uneven_batch=self.forward_metadata.uneven_batch,
                 stop_at_request_splits=self.enable_deterministic,
+                k_fp4_scales=k_fp4_scales,
+                v_fp4_scales=v_fp4_scales,
             )
             local_lse = torch.logsumexp(
                 self.forward_metadata.attn_lse[
@@ -2850,10 +2876,11 @@ class TritonAttnBackend(AttentionBackend):
                 max_kv_splits = _hip.decode_split_bound(self, q.shape[0])
             attn_logits = attn_logits[:, :, :max_kv_splits]
             attn_lse = attn_lse[:, :, :max_kv_splits]
+        decode_k, decode_v, k_fp4_scales, v_fp4_scales = self._decode_kv_tensors(layer)
         self.decode_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            decode_k,
+            decode_v,
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
             kv_indptr,
             kv_indices,
@@ -2881,6 +2908,8 @@ class TritonAttnBackend(AttentionBackend):
             stop_at_request_splits=self.enable_deterministic,
             lse_out=lse,
             gate_sink=gate_sink,
+            k_fp4_scales=k_fp4_scales,
+            v_fp4_scales=v_fp4_scales,
         )
         return (o, lse) if return_lse else o
 

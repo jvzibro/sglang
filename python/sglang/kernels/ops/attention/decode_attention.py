@@ -32,6 +32,9 @@ from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod,
     unpack_aux_tensors,
 )
+from sglang.kernels.ops.kvcache.fp4_mx_block16 import (
+    dequantize_fp4_mx_block16_value,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_core_count,
@@ -262,6 +265,18 @@ def tanh(x):
 
 
 @triton.jit
+def _load_fp4mx_cache_tile(
+    buffer, scales, packed_offsets, scale_offsets, logical_dim_offsets, mask
+):
+    """Load packed bytes/scales and return logical BF16 K/V values."""
+    packed = tl.load(buffer + packed_offsets, mask=mask, other=0)
+    scale_offset = tl.load(scales + scale_offsets, mask=mask, other=127)
+    low = dequantize_fp4_mx_block16_value(packed & 0x0F, scale_offset)
+    high = dequantize_fp4_mx_block16_value((packed >> 4) & 0x0F, scale_offset)
+    return tl.where(logical_dim_offsets % 2 == 0, low, high)
+
+
+@triton.jit
 def _fwd_kernel_stage1(
     Q,
     K_Buffer,
@@ -305,6 +320,11 @@ def _fwd_kernel_stage1(
     aux0_len=0,
     uneven_batch=None,
     ROTATE_BATCH: tl.constexpr = False,
+    K_Scale=None,
+    V_Scale=None,
+    FP4_K_ROW_STRIDE=0,
+    FP4_V_ROW_STRIDE=0,
+    IS_FP4: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -372,11 +392,28 @@ def _fwd_kernel_stage1(
                     + cur_kv_head * stride_buf_kh
                     + offs_d[None, :]
                 )
-            k = tl.load(
-                K_Buffer + offs_buf_k,
-                mask=(offs_n[:, None] < split_kv_end) & (mask_d[None, :]),
-                other=0.0,
-            )
+            mask_k = (offs_n[:, None] < split_kv_end) & (mask_d[None, :])
+            if IS_FP4:
+                packed_offs_k = offs_buf_k - offs_d[None, :] + offs_d[None, :] // 2
+                scale_offs_k = (
+                    kv_loc[:, None] * FP4_K_ROW_STRIDE
+                    + cur_kv_head * (Lk // 16)
+                    + offs_d[None, :] // 16
+                )
+            else:
+                packed_offs_k = offs_buf_k
+                scale_offs_k = offs_buf_k
+            if IS_FP4:
+                k = _load_fp4mx_cache_tile(
+                    K_Buffer,
+                    K_Scale,
+                    packed_offs_k,
+                    scale_offs_k,
+                    offs_d[None, :],
+                    mask_k,
+                )
+            else:
+                k = tl.load(K_Buffer + packed_offs_k, mask=mask_k, other=0.0)
             # Reduce in fp32; a bf16 tl.sum rounds each partial sum in compiler order.
             # Cast the product, not q and k, to avoid a fp32 [BLOCK_N, D] tile.
             qk = tl.sum((q[None, :] * k).to(tl.float32), 1)
@@ -417,11 +454,28 @@ def _fwd_kernel_stage1(
                     + cur_kv_head * stride_buf_vh
                     + offs_dv[None, :]
                 )
-            v = tl.load(
-                V_Buffer + offs_buf_v,
-                mask=(offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
-                other=0.0,
-            )
+            mask_v = (offs_n[:, None] < split_kv_end) & (mask_dv[None, :])
+            if IS_FP4:
+                packed_offs_v = offs_buf_v - offs_dv[None, :] + offs_dv[None, :] // 2
+                scale_offs_v = (
+                    kv_loc[:, None] * FP4_V_ROW_STRIDE
+                    + cur_kv_head * (Lv // 16)
+                    + offs_dv[None, :] // 16
+                )
+            else:
+                packed_offs_v = offs_buf_v
+                scale_offs_v = offs_buf_v
+            if IS_FP4:
+                v = _load_fp4mx_cache_tile(
+                    V_Buffer,
+                    V_Scale,
+                    packed_offs_v,
+                    scale_offs_v,
+                    offs_dv[None, :],
+                    mask_v,
+                )
+            else:
+                v = tl.load(V_Buffer + packed_offs_v, mask=mask_v, other=0.0)
 
             n_e_max = tl.maximum(tl.max(qk, 0), e_max)
             re_scale = tl.exp(e_max - n_e_max)
@@ -474,6 +528,8 @@ def _decode_att_m_fwd(
     score_mod=None,
     aux_tensors=None,
     uneven_batch=None,
+    k_fp4_scales=None,
+    v_fp4_scales=None,
 ):
     BLOCK = 64
     # [TODO] work around SGPR limit on MI3xx
@@ -482,9 +538,15 @@ def _decode_att_m_fwd(
     MAX_KV_SPLITS = max_kv_splits
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
+    is_fp4 = k_fp4_scales is not None
+    assert is_fp4 == (v_fp4_scales is not None)
+    if is_fp4:
+        Lk *= 2
+        Lv *= 2
 
     kv_head_num = k_buffer.shape[-2]
-
+    fp4_k_row_stride = kv_head_num * Lk // 16 if is_fp4 else 0
+    fp4_v_row_stride = kv_head_num * Lv // 16 if is_fp4 else 0
     batch, head_num = q.shape[0], q.shape[1]
 
     grid = (batch, head_num, MAX_KV_SPLITS)
@@ -553,6 +615,11 @@ def _decode_att_m_fwd(
         aux0_len=aux0_len,
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
+        K_Scale=k_fp4_scales,
+        V_Scale=v_fp4_scales,
+        FP4_K_ROW_STRIDE=fp4_k_row_stride,
+        FP4_V_ROW_STRIDE=fp4_v_row_stride,
+        IS_FP4=is_fp4,
     )
 
 
@@ -609,6 +676,11 @@ def _fwd_grouped_kernel_stage1(
     ROTATE_BATCH: tl.constexpr = False,
     SPLIT_STRIDE: tl.constexpr = 0,
     V_TOKENS_LAST: tl.constexpr = False,
+    K_Scale=None,
+    V_Scale=None,
+    FP4_K_ROW_STRIDE=0,
+    FP4_V_ROW_STRIDE=0,
+    IS_FP4: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -715,7 +787,10 @@ def _fwd_grouped_kernel_stage1(
             # bf16 cache. (Do NOT "optimize" this back to q.to(fp8) on gfx1250.)
             # On all other platforms keep the original downcast of q to the KV dtype.
             # TODO: remove this branch once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250:
+            if IS_FP4:
+                # The eager plain reader used BF16 K/V. Do not cast Q to uint8.
+                q_k = q.to(tl.bfloat16)
+            elif IS_GFX1250:
                 q_k = q
             else:
                 q_k = q.to(K_Buffer.dtype.element_ty)
@@ -741,11 +816,28 @@ def _fwd_grouped_kernel_stage1(
                         + tok_in_p[None, :] * stride_buf_ktok
                         + base_offs_k
                     )
-                k = tl.load(
-                    K_Buffer + offs_buf_k,
-                    mask=(offs_n[None, :] < split_kv_end) & (mask_d[:, None]),
-                    other=0.0,
-                )
+                mask_k = (offs_n[None, :] < split_kv_end) & (mask_d[:, None])
+                if IS_FP4:
+                    packed_offs_k = offs_buf_k - offs_d[:, None] + offs_d[:, None] // 2
+                    scale_offs_k = (
+                        kv_loc[None, :] * FP4_K_ROW_STRIDE
+                        + cur_kv_head * (Lk // 16)
+                        + offs_d[:, None] // 16
+                    )
+                else:
+                    packed_offs_k = offs_buf_k
+                    scale_offs_k = offs_buf_k
+                if IS_FP4:
+                    k = _load_fp4mx_cache_tile(
+                        K_Buffer,
+                        K_Scale,
+                        packed_offs_k,
+                        scale_offs_k,
+                        offs_d[:, None],
+                        mask_k,
+                    )
+                else:
+                    k = tl.load(K_Buffer + packed_offs_k, mask=mask_k, other=0.0)
                 if IS_GFX1250:
                     qk = tl.dot(q_k, k.to(q_k.dtype))
                 else:
@@ -807,13 +899,34 @@ def _fwd_grouped_kernel_stage1(
                             + tok_in_p[None, :] * stride_buf_vtok
                             + base_offs_v
                         )
-                    v = tl.trans(
-                        tl.load(
-                            V_Buffer + offs_buf_v,
-                            mask=(offs_n[None, :] < split_kv_end) & (mask_dv[:, None]),
-                            other=0.0,
+                    mask_v = (offs_n[None, :] < split_kv_end) & (mask_dv[:, None])
+                    if IS_FP4:
+                        packed_offs_v = (
+                            offs_buf_v - offs_dv[:, None] + offs_dv[:, None] // 2
                         )
-                    )
+                        scale_offs_v = (
+                            kv_loc[None, :] * FP4_V_ROW_STRIDE
+                            + cur_kv_head * (Lv // 16)
+                            + offs_dv[:, None] // 16
+                        )
+                    else:
+                        packed_offs_v = offs_buf_v
+                        scale_offs_v = offs_buf_v
+                    if IS_FP4:
+                        v = tl.trans(
+                            _load_fp4mx_cache_tile(
+                                V_Buffer,
+                                V_Scale,
+                                packed_offs_v,
+                                scale_offs_v,
+                                offs_dv[:, None],
+                                mask_v,
+                            )
+                        )
+                    else:
+                        v = tl.trans(
+                            tl.load(V_Buffer + packed_offs_v, mask=mask_v, other=0.0)
+                        )
                 else:
                     if PAGE_SIZE == 1:
                         offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
@@ -823,11 +936,30 @@ def _fwd_grouped_kernel_stage1(
                             + tok_in_p[:, None] * stride_buf_vtok
                             + base_offs_v
                         )
-                    v = tl.load(
-                        V_Buffer + offs_buf_v,
-                        mask=(offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
-                        other=0.0,
-                    )
+                    mask_v = (offs_n[:, None] < split_kv_end) & (mask_dv[None, :])
+                    if IS_FP4:
+                        packed_offs_v = (
+                            offs_buf_v - offs_dv[None, :] + offs_dv[None, :] // 2
+                        )
+                        scale_offs_v = (
+                            kv_loc[:, None] * FP4_V_ROW_STRIDE
+                            + cur_kv_head * (Lv // 16)
+                            + offs_dv[None, :] // 16
+                        )
+                    else:
+                        packed_offs_v = offs_buf_v
+                        scale_offs_v = offs_buf_v
+                    if IS_FP4:
+                        v = _load_fp4mx_cache_tile(
+                            V_Buffer,
+                            V_Scale,
+                            packed_offs_v,
+                            scale_offs_v,
+                            offs_dv[None, :],
+                            mask_v,
+                        )
+                    else:
+                        v = tl.load(V_Buffer + packed_offs_v, mask=mask_v, other=0.0)
 
                 n_e_max = tl.maximum(tl.max(qk, 1), e_max)
                 re_scale = tl.exp(e_max - n_e_max)
@@ -838,7 +970,10 @@ def _fwd_grouped_kernel_stage1(
                 # fp32 SDPA reference (recovers gfx1250 R1 GSM8K ~0.82 -> ~0.92 with
                 # attention idealized). On other platforms restore the p.to(v.dtype) cast.
                 # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
-                if IS_GFX1250:
+                if IS_FP4:
+                    # Match the old plain reader's BF16 V and P-value dot types.
+                    acc += tl.dot(p.to(tl.bfloat16), v)
+                elif IS_GFX1250:
                     acc += tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
                 else:
                     acc += tl.dot(p.to(v.dtype), v)
@@ -896,10 +1031,19 @@ def _decode_grouped_att_m_fwd(
     tune_mla: bool = False,
     forced_kv_splits: int = 0,
     uneven_batch=None,
+    k_fp4_scales=None,
+    v_fp4_scales=None,
 ):
     BLOCK = 32
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
+    is_fp4 = k_fp4_scales is not None
+    assert is_fp4 == (v_fp4_scales is not None)
+    if is_fp4:
+        assert not has_mla
+        assert Lk % 8 == 0 and Lv % 8 == 0
+        Lk *= 2
+        Lv *= 2
 
     # [TODO] work around shmem limit on MI3xx
     if _is_hip and Lk >= 576:
@@ -919,6 +1063,8 @@ def _decode_grouped_att_m_fwd(
     # 4-D view exposes head_num at dim 2; legacy 3-D exposes
     # it at dim 1.
     kv_head_num = k_buffer.shape[-2]
+    fp4_k_row_stride = kv_head_num * Lk // 16 if is_fp4 else 0
+    fp4_v_row_stride = kv_head_num * Lv // 16 if is_fp4 else 0
     batch, head_num = q.shape[0], q.shape[1]
     kv_group_num = q.shape[1] // kv_head_num
 
@@ -1022,6 +1168,11 @@ def _decode_grouped_att_m_fwd(
         # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
         V_TOKENS_LAST=not has_mla
         and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
+        K_Scale=k_fp4_scales,
+        V_Scale=v_fp4_scales,
+        FP4_K_ROW_STRIDE=fp4_k_row_stride,
+        FP4_V_ROW_STRIDE=fp4_v_row_stride,
+        IS_FP4=is_fp4,
         **extra_kargs,
     )
 
@@ -1192,7 +1343,8 @@ def _decode_softmax_reducev_fwd(
 ):
     batch, head_num = q.shape[0], q.shape[1]
     gate, gate_sinks = gate_sink if gate_sink is not None else (None, None)
-    Lv = v_buffer.shape[-1]
+    # Output geometry is logical even when the raw cache stores packed FP4.
+    Lv = o.shape[-1]
     BLOCK_DV = triton.next_power_of_2(Lv)
 
     MAX_KV_SPLITS = max_kv_splits
@@ -1269,6 +1421,8 @@ def decode_attention_fwd_normal(
     stop_at_request_splits: bool = False,
     lse_out=None,
     gate_sink=None,
+    k_fp4_scales=None,
+    v_fp4_scales=None,
 ):
     _decode_att_m_fwd(
         q,
@@ -1287,6 +1441,8 @@ def decode_attention_fwd_normal(
         score_mod=score_mod,
         aux_tensors=aux_tensors,
         uneven_batch=uneven_batch,
+        k_fp4_scales=k_fp4_scales,
+        v_fp4_scales=v_fp4_scales,
     )
     _decode_softmax_reducev_fwd(
         attn_logits,
@@ -1330,6 +1486,8 @@ def decode_attention_fwd_grouped(
     stop_at_request_splits: bool = False,
     lse_out=None,
     gate_sink=None,
+    k_fp4_scales=None,
+    v_fp4_scales=None,
 ):
     tune_mla, forced_kv_splits = _mla_launch_plan(q, k_buffer, max_kv_splits, has_mla)
     _decode_grouped_att_m_fwd(
@@ -1353,6 +1511,8 @@ def decode_attention_fwd_grouped(
         tune_mla=tune_mla,
         forced_kv_splits=forced_kv_splits,
         uneven_batch=uneven_batch,
+        k_fp4_scales=k_fp4_scales,
+        v_fp4_scales=v_fp4_scales,
     )
     _decode_softmax_reducev_fwd(
         attn_logits,
@@ -1404,6 +1564,8 @@ def decode_attention_fwd(
     stop_at_request_splits: bool = False,
     lse_out=None,
     gate_sink=None,
+    k_fp4_scales=None,
+    v_fp4_scales=None,
 ):
     """``stop_at_request_splits``: the merge walks each request's own split count
     instead of the whole budget. It skips the empty tail of a large budget
@@ -1436,6 +1598,7 @@ def decode_attention_fwd(
     # ROCm/AMD only: Lean is validated on MI300X/MI355X; CUDA/NVIDIA uses the standard kernel.
     if (
         _is_hip
+        and k_fp4_scales is None
         and _lean_head_dim_ok(k_buffer.shape[-1], v_buffer.shape[-1])
         and _should_use_lean_decode(
             enable_lean, logit_cap, sinks, xai_temperature_len, score_mod
@@ -1492,6 +1655,8 @@ def decode_attention_fwd(
             stop_at_request_splits=stop_at_request_splits,
             lse_out=lse_out,
             gate_sink=gate_sink,
+            k_fp4_scales=k_fp4_scales,
+            v_fp4_scales=v_fp4_scales,
         )
     else:
         # GQA/MQA/MLA
@@ -1520,6 +1685,8 @@ def decode_attention_fwd(
             stop_at_request_splits=stop_at_request_splits,
             lse_out=lse_out,
             gate_sink=gate_sink,
+            k_fp4_scales=k_fp4_scales,
+            v_fp4_scales=v_fp4_scales,
         )
 
 
