@@ -11,7 +11,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend  # isort: skip
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 def _raw_cache():
