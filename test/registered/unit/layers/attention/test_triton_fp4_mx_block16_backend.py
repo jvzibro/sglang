@@ -676,4 +676,4 @@ def test_fp4_mx_block16_bf16_dequant_bit_exact_all_codes():
 
 
 if __name__ == "__main__":
-    pytest.main([__file__])
+    raise SystemExit(pytest.main([__file__]))
