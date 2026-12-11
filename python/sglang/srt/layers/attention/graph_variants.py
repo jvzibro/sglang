@@ -68,6 +68,112 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
         return self.fallback_label
 
 
+FP4MX_DEFAULT_GRAPH_LABEL = "fp4_mx_default"
+FP4MX_LONG_PIPELINE_GRAPH_LABEL = "fp4_mx_n64_stage1"
+
+
+def validate_fp4_mx_decode_seq_len_range(
+    value: Optional[list[int] | tuple[int, ...]],
+) -> Optional[tuple[int, int]]:
+    """Validate an operator-supplied prefix-token interval; never invent bounds.
+
+    ``seq_lens_cpu`` contains each request's *current* prefix/cache length for
+    the replay (including tokens), not a character count or merely the
+    original prompt length. Missing means disabled, not a default threshold.
+    We deliberately reject bool even though Python considers it an int.
+    """
+    if value is None:
+        return None
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or any(type(endpoint) is not int for endpoint in value)
+    ):
+        raise ValueError(
+            "--triton-attention-fp4-mx-long-decode-seq-len-range requires "
+            "exactly two integer endpoints LOW HIGH"
+        )
+    low, high = value
+    if low <= 0 or high < low:
+        raise ValueError(
+            "--triton-attention-fp4-mx-long-decode-seq-len-range requires "
+            "positive ordered endpoints: 0 < LOW <= HIGH"
+        )
+    return low, high
+
+
+@dataclass(frozen=True)
+class Fp4MxLongGraphVariants:
+    """Narrow, explicit cohort eligible for the stage-1 FP4 graph variant.
+
+    ``default_label`` is a separately captured graph with *original* stage
+    behavior. It is distinct from ``None`` because every capture_label must be
+    materialized; plain buckets outside the opt-in policy still use the old
+    one-graph-None path. ``select`` (legacy protocol without bucket context)
+    conservatively never picks the fast graph. Replay uses the bucket-aware
+    method below when present to avoid confusing padding with real requests.
+    """
+
+    interval: tuple[int, int]
+    default_label: str = FP4MX_DEFAULT_GRAPH_LABEL
+    fast_label: str = FP4MX_LONG_PIPELINE_GRAPH_LABEL
+    capture_batch_sizes: frozenset[int] = frozenset({8})
+    require_capture_admission: bool = True
+
+    def __post_init__(self) -> None:
+        interval = validate_fp4_mx_decode_seq_len_range(self.interval)
+        if interval is None:
+            raise ValueError(
+                "FP4-MX long graph variants require an explicit valid interval; "
+                "no implicit default cutoff is defined"
+            )
+        object.__setattr__(self, "interval", interval)
+
+    @property
+    def capture_labels(self) -> tuple[str, str]:
+        # The ordinary capture is always available as the fallback. The fast
+        # label is initial bs-8 scope only and is never admitted speculatively.
+        return (self.default_label, self.fast_label)
+
+    def select(self, forward_batch) -> str:
+        return self.default_label
+
+    def select_with_bucket(self, forward_batch, capture_batch_size: int) -> str:
+        if (
+            type(capture_batch_size) is not int
+            or capture_batch_size not in self.capture_batch_sizes
+            or getattr(forward_batch, "batch_size", None) != capture_batch_size
+        ):
+            return self.default_label
+        mode = getattr(forward_batch, "forward_mode", None)
+        is_decode = getattr(mode, "is_decode", None)
+        if not callable(is_decode) or not is_decode():
+            return self.default_label
+        if getattr(forward_batch, "spec_info", None) is not None:
+            return self.default_label
+
+        lengths = getattr(forward_batch, "seq_lens_cpu", None)
+        if (
+            lengths is None
+            or getattr(lengths, "device", None) is None
+            or lengths.device.type != "cpu"
+            or str(getattr(lengths, "dtype", None)) != "torch.int64"
+            or lengths.dim() != 1
+            or lengths.numel() != capture_batch_size
+        ):
+            return self.default_label
+        # CPU-resident scalar metadata only. Values are read via CPU iteration,
+        # never GPU .item(), .cpu(), .tolist(), .sum() or a global max_seq_len.
+        try:
+            prefixes = [int(value) for value in lengths]
+        except (TypeError, ValueError, AttributeError):
+            return self.default_label
+        low, high = self.interval
+        if not prefixes or any(prefix < low or prefix > high for prefix in prefixes):
+            return self.default_label
+        return self.fast_label
+
+
 def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariants]:
     from sglang.srt.configs.model_config import (
         get_dsa_index_kpool,

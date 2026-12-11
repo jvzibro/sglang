@@ -866,12 +866,42 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ) -> Optional[str]:
         if not self._attention_varies_at(capture_batch_size):
             return None
-        return self.attention_graph_variants.select(forward_batch)
+        select_with_bucket = getattr(
+            self.attention_graph_variants, "select_with_bucket", None
+        )
+        if select_with_bucket is None:
+            return self.attention_graph_variants.select(forward_batch)
+
+        # Bucket-aware cohort providers need real raw-vs-padded semantics and
+        # actual backend admission, not merely a fast label in Python metadata.
+        desired = select_with_bucket(forward_batch, capture_batch_size)
+        fallback = self.attention_graph_variants.default_label
+        candidates = [desired] if desired == fallback else [desired, fallback]
+        for candidate in candidates:
+            key = self._make_graph_key(
+                self._capture_graph_size(
+                    bs=capture_batch_size,
+                    num_tokens=capture_batch_size * self.captured_req_width,
+                ),
+                self._resolve_lora_variant(forward_batch),
+                candidate,
+            )
+            if self.backend.can_run(forward_batch, key):
+                return candidate
+        # A missing fast and original variant forces normal eager admission to
+        # fail, not a fabricated replay of a graph this backend does not own.
+        return None
 
     def _attention_varies_at(self, bs: int) -> bool:
         sizes = self.attention_variant_sizes
-        return self.attention_graph_variants is not None and (
-            sizes is None or bs in sizes
+        if self.attention_graph_variants is None:
+            return False
+        scoped_sizes = getattr(
+            self.attention_graph_variants, "capture_batch_sizes", None
+        )
+        return (
+            (sizes is None or bs in sizes)
+            and (scoped_sizes is None or bs in scoped_sizes)
         )
 
     def _resolve_lora_variant(self, forward_batch: ForwardBatch):
@@ -1034,13 +1064,28 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         else:
             cuda_graph_bs = forward_batch.batch_size
 
+        precise_attention_admission = self.disable_padding or getattr(
+            self.attention_graph_variants, "require_capture_admission", False
+        )
+        # Restrict the FP4-style cohort to a graph that exists at the same
+        # padded bucket replay will select. Ordinary/default padding is not an
+        # admission to use the fast graph merely because raw_bs rounds up.
+        admission_bs = cuda_graph_bs
+        if (
+            not self.disable_padding
+            and getattr(
+                self.attention_graph_variants, "require_capture_admission", False
+            )
+            and cuda_graph_bs <= self.max_bs
+        ):
+            admission_bs = self._pad_to_bucket(cuda_graph_bs, self.capture_bs)
         graph_key = self._with_logits_variant(
             self._make_graph_key(
-                cuda_graph_bs,
+                admission_bs,
                 variant_label=self._resolve_lora_variant(forward_batch),
                 attention_variant=(
-                    self._resolve_attention_variant(forward_batch, cuda_graph_bs)
-                    if self.disable_padding
+                    self._resolve_attention_variant(forward_batch, admission_bs)
+                    if precise_attention_admission
                     else None
                 ),
             ),
@@ -1049,7 +1094,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         is_bs_supported = (
             self.backend.can_run(forward_batch, graph_key)
-            if self.disable_padding
+            if precise_attention_admission
             else cuda_graph_bs <= self.max_bs
         )
 

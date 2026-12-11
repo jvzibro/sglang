@@ -491,6 +491,33 @@ class ExecKernel(msgspec.Struct):
         Optional[int],
         "The size of split KV tile in flash decoding Triton kernel. Used for deterministic inference.",
     ] = None
+    triton_attention_fp4_mx_long_decode_seq_len_range: A[
+        Optional[List[int]],
+        Arg(
+            help=(
+                "Optional inclusive [LOW, HIGH] inclusive-token interval for the "
+                "scoped inline-FP4 grouped-decode graph variant. Each request's "
+                "current prefix/cache length as exposed by replay-time "
+                "forward_batch.seq_lens_cpu (not just its original input "
+                "length) must be inside the interval. Requires exactly two "
+                "positive ordered endpoint ints. Unset disables the variant; "
+                "this flag does not change model or KV-cache quantization."
+            ),
+            nargs=2,
+        ),
+    ] = None
+
+    def __post_init__(self) -> None:
+        if self.triton_attention_fp4_mx_long_decode_seq_len_range is not None:
+            from sglang.srt.layers.attention.graph_variants import (
+                validate_fp4_mx_decode_seq_len_range,
+            )
+
+            interval = validate_fp4_mx_decode_seq_len_range(
+                self.triton_attention_fp4_mx_long_decode_seq_len_range
+            )
+            self.triton_attention_fp4_mx_long_decode_seq_len_range = list(interval)
+
     flashinfer_mla_disable_ragged: A[
         bool, "Not using ragged prefill wrapper when running flashinfer mla"
     ] = False

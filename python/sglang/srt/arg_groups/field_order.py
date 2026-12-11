@@ -608,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
+    "triton_attention_fp4_mx_long_decode_seq_len_range",
 )
 # fmt: on

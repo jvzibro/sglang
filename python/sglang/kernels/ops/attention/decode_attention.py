@@ -1249,6 +1249,115 @@ def _fwd_grouped_kernel_stage1(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+def _fp4_mx_stage1_override_supported(
+    *,
+    q,
+    k_buffer,
+    v_buffer,
+    k_scale_buffer,
+    v_scale_buffer,
+    kv_indices,
+    kv_indptr,
+    is_fp4_mx_block16,
+    use_pdl,
+    page_size,
+    has_mla,
+    aligned,
+    score_mod,
+    xai_temperature_len,
+) -> bool:
+    """Structural gate for the already-measured N64/stages1 capture variant.
+
+    No data conversion or alternative accessor is attempted when this is false;
+    the original launcher remains responsible for its existing defaults.
+    """
+    tensor_group = (
+        q,
+        k_buffer,
+        v_buffer,
+        k_scale_buffer,
+        v_scale_buffer,
+        kv_indices,
+        kv_indptr,
+    )
+    if any(tensor is None for tensor in tensor_group):
+        return False
+    if is_fp4_mx_block16 is not True:
+        return False
+    # Device attributes only: no host read, transfer, coercion or new reader.
+    if any(
+        getattr(tensor, "device", None) is None
+        or tensor.device.type != "cuda"
+        or tensor.device != q.device
+        for tensor in tensor_group
+    ):
+        return False
+    if (
+        _is_hip
+        or not current_arch().is_sm(12, 0)
+        or q.ndim != 3
+        or q.dtype != torch.bfloat16
+        or tuple(q.shape) != (8, 32, 128)
+        or use_pdl is not True
+        or page_size != 1
+        or has_mla
+        or not aligned
+        or score_mod is not None
+        or xai_temperature_len > 0
+        or k_scale_buffer is None
+        or v_scale_buffer is None
+        or k_buffer.ndim != 3
+        or v_buffer.ndim != 3
+        or k_buffer.dtype != torch.uint8
+        or v_buffer.dtype != torch.uint8
+        or k_buffer.shape != v_buffer.shape
+        or k_buffer.shape[1:] != (8, 64)
+        or k_buffer.stride() != (512, 64, 1)
+        or v_buffer.stride() != (512, 64, 1)
+        or q.shape[1] // k_buffer.shape[-2] != 4
+        or k_scale_buffer.ndim != 2
+        or v_scale_buffer.ndim != 2
+        or k_scale_buffer.dtype != torch.uint8
+        or v_scale_buffer.dtype != torch.uint8
+        or k_scale_buffer.shape != v_scale_buffer.shape
+        or k_scale_buffer.shape[0] != k_buffer.shape[0]
+        or k_scale_buffer.shape[1] != 64
+        or k_scale_buffer.stride() != (64, 1)
+        or v_scale_buffer.stride() != (64, 1)
+        or kv_indices.ndim != 1
+        or kv_indices.dtype != torch.int64
+        or kv_indices.stride(0) != 1
+        or kv_indptr.ndim != 1
+        or kv_indptr.dtype != torch.int32
+        or kv_indptr.shape[0] != q.shape[0] + 1
+        or kv_indptr.stride(0) != 1
+    ):
+        return False
+    return True
+
+
+def _grouped_stage1_override_kwargs(override, sinks):
+    """Forward only a valid supported capture choice; never mislabel a graph."""
+    if override is None:
+        return {}
+    if type(override) is not int or override != 1:
+        raise ValueError(
+            "grouped_stage1_num_stages_override supports only None or integer 1"
+        )
+    if sinks is not None:
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        if get_is_capture_mode():
+            raise RuntimeError(
+                "fp4_mx_n64_stage1 capture requires sinks=None; preserve "
+                "the original pipeline for sink-based direct calls"
+            )
+        return {}
+    return {"grouped_stage1_num_stages_override": override}
+
+
 def _decode_grouped_att_m_fwd(
     q,
     k_buffer,
@@ -1272,6 +1381,7 @@ def _decode_grouped_att_m_fwd(
     uneven_batch=None,
     k_scale_buffer=None,
     v_scale_buffer=None,
+    grouped_stage1_num_stages_override=None,
 ):
     BLOCK = 32
     is_fp4_mx_block16 = k_scale_buffer is not None
@@ -1368,11 +1478,52 @@ def _decode_grouped_att_m_fwd(
         )
     )
 
+    # Default/other calls leave the established num_stages untouched. Python-only
+    # capture option, not a dynamic replay-time retuning of an existing graph.
+    if grouped_stage1_num_stages_override is not None:
+        if (
+            type(grouped_stage1_num_stages_override) is not int
+            or grouped_stage1_num_stages_override != 1
+        ):
+            raise ValueError(
+                "grouped_stage1_num_stages_override supports only None or integer 1"
+            )
+        if not _fp4_mx_stage1_override_supported(
+            q=q,
+            k_buffer=k_buffer,
+            v_buffer=v_buffer,
+            k_scale_buffer=k_scale_buffer,
+            v_scale_buffer=v_scale_buffer,
+            kv_indices=kv_indices,
+            kv_indptr=kv_indptr,
+            is_fp4_mx_block16=is_fp4_mx_block16,
+            use_pdl=use_pdl,
+            page_size=page_size,
+            has_mla=has_mla,
+            aligned=fp4_aligned,
+            score_mod=score_mod,
+            xai_temperature_len=xai_temperature_len,
+        ):
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_is_capture_mode,
+            )
+
+            if get_is_capture_mode():
+                raise RuntimeError(
+                    "requested fp4_mx_n64_stage1 capture is incompatible with "
+                    "current query/cache/device/tile configuration; refusing to "
+                    "emit a mislabeled fast graph"
+                )
+            # An unsupported direct internal call stays on its original defaults;
+            # it does not get coerced into a quantized cache or alternate reader.
+        else:
+            num_stages = grouped_stage1_num_stages_override
+
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
         score_mod, aux_tensors
     )
 
-    _fwd_grouped_kernel_stage1[grid](
+    compiled_stage1 = _fwd_grouped_kernel_stage1[grid](
         q,
         k_buffer,
         v_buffer,
@@ -1442,6 +1593,22 @@ def _decode_grouped_att_m_fwd(
         IS_FP4_ALIGNED=fp4_aligned,
         **extra_kargs,
     )
+    if grouped_stage1_num_stages_override is not None:
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        if get_is_capture_mode():
+            # This is actual returned JIT kernel metadata, not a cache-name guess.
+            actual_depth = getattr(
+                getattr(compiled_stage1, "metadata", None), "num_stages", None
+            )
+            if actual_depth != grouped_stage1_num_stages_override:
+                raise RuntimeError(
+                    "fp4_mx_n64_stage1 graph attestation failed: compiled stage "
+                    f"metadata is {actual_depth!r}, not the requested "
+                    f"{grouped_stage1_num_stages_override!r}"
+                )
 
 
 @triton.jit
@@ -1760,6 +1927,7 @@ def decode_attention_fwd_grouped(
     gate_sink=None,
     k_scale_buffer=None,
     v_scale_buffer=None,
+    grouped_stage1_num_stages_override=None,
 ):
     assert (k_scale_buffer is None) == (v_scale_buffer is None), (
         "k_scale_buffer and v_scale_buffer must either both be provided or both be None"
@@ -1770,6 +1938,11 @@ def decode_attention_fwd_grouped(
     else:
         tune_mla, forced_kv_splits = _mla_launch_plan(
             q, k_buffer, max_kv_splits, has_mla
+        )
+    stage_override_kwargs = {}
+    if grouped_stage1_num_stages_override is not None:
+        stage_override_kwargs = _grouped_stage1_override_kwargs(
+            grouped_stage1_num_stages_override, sinks
         )
     _decode_grouped_att_m_fwd(
         q,
@@ -1794,6 +1967,7 @@ def decode_attention_fwd_grouped(
         uneven_batch=uneven_batch,
         k_scale_buffer=k_scale_buffer,
         v_scale_buffer=v_scale_buffer,
+        **stage_override_kwargs,
     )
     _decode_softmax_reducev_fwd(
         attn_logits,
@@ -1848,6 +2022,7 @@ def decode_attention_fwd(
     gate_sink=None,
     k_scale_buffer=None,
     v_scale_buffer=None,
+    grouped_stage1_num_stages_override=None,
 ):
     """``stop_at_request_splits``: the merge walks each request's own split count
     instead of the whole budget. It skips the empty tail of a large budget
@@ -1858,7 +2033,14 @@ def decode_attention_fwd(
     gate_sink (gate (batch, heads * dv), sinks (batch, heads)), if given, scales the
     output by sigmoid(gate) * sigmoid(lse - sink) in the reduction.
     k_scale_buffer / v_scale_buffer: optional per-block-16 E8M0 uint8 scale buffers
-    for inline ``fp4_mx_block16`` KV dequantization."""
+    for inline ``fp4_mx_block16`` KV dequantization.
+
+    ``grouped_stage1_num_stages_override``: Python-only option for an explicitly
+    gated N64/stages1 CUDA graph capture. ``None`` preserves all established
+    choices. Only integer ``1`` is accepted, and only for the aligned inline-FP4
+    BF16/GQA4/128-wide/SM120/page-1 structure. Unsupported direct calls retain
+    their original configuration; capture-time mismatches are rejected. Stage-2
+    reduction and its configuration are unaffected."""
     assert gate_sink is None or sinks is None, (
         "the gate-sink epilogue replaces the sink path"
     )
@@ -1946,6 +2128,11 @@ def decode_attention_fwd(
         )
     else:
         # GQA/MQA/MLA
+        stage_override_kwargs = {}
+        if grouped_stage1_num_stages_override is not None:
+            stage_override_kwargs = _grouped_stage1_override_kwargs(
+                grouped_stage1_num_stages_override, sinks
+            )
         decode_attention_fwd_grouped(
             q,
             k_buffer,
@@ -1973,6 +2160,7 @@ def decode_attention_fwd(
             gate_sink=gate_sink,
             k_scale_buffer=k_scale_buffer,
             v_scale_buffer=v_scale_buffer,
+            **stage_override_kwargs,
         )
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -48,7 +49,16 @@ from sglang.srt.model_executor.cuda_graph_config import (
     cuda_graph_fully_disabled,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.layers.attention.graph_variants import (
+    FP4MX_LONG_PIPELINE_GRAPH_LABEL,
+    Fp4MxLongGraphVariants,
+    validate_fp4_mx_decode_seq_len_range,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
+    get_is_capture_mode,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.eagle_utils import draft_step_writes
 from sglang.srt.speculative.spec_utils import (
@@ -72,6 +82,24 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_gfx942 = is_gfx942_supported()
 _is_xpu = is_xpu()
+
+logger = logging.getLogger(__name__)
+
+
+def _fp4_mx_capture_stage1_kwargs() -> dict:
+    """Only capture-label-driven Python kwargs; replay cannot mutate pipeline depth.
+
+    The capture runner owns this label through warmup and recording. Ordinary
+    replay does not re-enter the Python Triton body, and a metadata lookup must
+    never be interpreted as permission to alter an already-recorded graph.
+    Default/other paths return an empty dict so all outgoing args are unchanged.
+    """
+    if not get_is_capture_mode():
+        return {}
+    if get_capture_attention_variant() == FP4MX_LONG_PIPELINE_GRAPH_LABEL:
+        return {"grouped_stage1_num_stages_override": 1}
+    return {}
+
 
 if _is_cuda:
     from sgl_kernel.utils import is_arch_support_pdl
@@ -269,6 +297,7 @@ class TritonAttnBackend(AttentionBackend):
         self.verify_shared_kv_fwd = torch.compiler.disable(verify_shared_kv_fwd)
 
         # Parse args
+        self.model_runner = model_runner
         self.skip_prefill = skip_prefill
         max_bs = model_runner.req_to_token_pool.size
         self.sliding_window_size = model_runner.sliding_window_size
@@ -1600,6 +1629,76 @@ class TritonAttnBackend(AttentionBackend):
             raise ValueError(
                 f"Invalid forward mode: {forward_mode=} for CUDA Graph replay."
             )
+
+    def _fp4_mx_scope_is_supported(self) -> bool:
+        """Only the measured BF16/GQA4/D128/SM120 inline-FP4 structure."""
+        mr = self.model_runner
+        if (
+            # Use canonical published/overridden topology, not local-head inference.
+            get_parallel().tp_size != 1
+            or self.use_mla
+            or self.dcp_size != 1
+            or self.sliding_window_size is not None
+            or self.page_size != 1
+            or self.enable_deterministic
+            or not self.use_pdl
+            or mr.is_draft_worker
+            or mr.spec_algorithm.is_speculative()
+            or mr.lora_manager is not None
+            or mr.model_config.dtype != torch.bfloat16
+            or mr.model_config.quantization is not None
+            or self.num_kv_head <= 0
+            or self.num_head // self.num_kv_head != 4
+            or self.v_head_dim != 128
+            or mr.model_config.head_dim != 128
+            or torch.cuda.get_device_capability(mr.gpu_id) != (12, 0)
+        ):
+            return False
+        # Reuse the current layer router/FP4 predicate only; never create a second
+        # accessor and never coerce BF16/other cache storage into FP4 just for this flag.
+        return self._is_fp4_mx_block16_layer(
+            self.kv_layers.read(self.token_to_kv_pool.start_layer)
+        )
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ):
+        raw_range = getattr(
+            get_exec().kernel, "triton_attention_fp4_mx_long_decode_seq_len_range", None
+        )
+        interval = validate_fp4_mx_decode_seq_len_range(raw_range)
+        if interval is None:
+            return None
+        if capture_forward_mode != ForwardMode.DECODE or captured_req_width != 1:
+            logger.warning(
+                "FP4-MX long-pipeline graph variant requires one-token plain decode; "
+                "keeping original behavior for other modes"
+            )
+            return None
+        if not self._fp4_mx_scope_is_supported():
+            logger.warning(
+                "FP4-MX long-pipeline graph variant not enabled: requires BF16/"
+                "inline-FP4/GQA4/D128/TP1/SM120/plain-decode/page1/PDL/model/cache "
+                "configuration; keeping the original graph variant"
+            )
+            return None
+
+        # This local prototype cannot attest restored artifact geometry. Being
+        # unable to inspect a restored CUDA graph's stages is a documented bounded
+        # gap, NOT permission to promote a fast capture. Persistence support remains
+        # unchanged for the default path: no Foundry/global cache flag is disabled.
+        from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+
+        adapter = get_foundry_adapter()
+        if adapter.enabled or adapter.mode is not None:
+            logger.warning(
+                "FP4-MX long-pipeline graph variant disabled because Foundry "
+                "persistence is enabled or a persistence mode is retained: restored "
+                "graph depth cannot be attested by this scoped prototype; keeping "
+                "original graph/cache behavior"
+            )
+            return None
+        return Fp4MxLongGraphVariants(interval=interval)
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
@@ -2972,6 +3071,9 @@ class TritonAttnBackend(AttentionBackend):
             gate_sink=gate_sink,
             k_scale_buffer=k_scale_buffer,
             v_scale_buffer=v_scale_buffer,
+            # An empty dict preserves the ordinary call's exact argument set.
+            # Only an explicitly captured eligible variant adds the public depth arg.
+            **_fp4_mx_capture_stage1_kwargs(),
         )
         return (o, lse) if return_lse else o
 

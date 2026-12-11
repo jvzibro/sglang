@@ -261,7 +261,23 @@ class ServerArgs:
     """
 
     def __post_init__(self):
-        """Leave construction unresolved; launchers and publishers call ``resolve_once``."""
+        """Validate constructor syntax without starting resolution.
+
+        Namespace annotations and defaults are harvested into ``ServerArgs``;
+        a namespace class's own ``__post_init__`` is not the assembled hook.
+        Central validation runs before ``resolve_once`` freezes the raw record.
+        """
+        if self.triton_attention_fp4_mx_long_decode_seq_len_range is not None:
+            # Keep the normal construction path lightweight and avoid module cycles.
+            from sglang.srt.layers.attention.graph_variants import (
+                validate_fp4_mx_decode_seq_len_range,
+            )
+
+            self.triton_attention_fp4_mx_long_decode_seq_len_range = list(
+                validate_fp4_mx_decode_seq_len_range(
+                    self.triton_attention_fp4_mx_long_decode_seq_len_range
+                )
+            )
 
     def resolve_once(self) -> None:
         """Resolve once, preserving declarations across pickling to child processes.
